@@ -44,6 +44,15 @@ plugged in, so it is `#[ignore]`d and never runs in CI:
 RTLSDR_SERIAL=<serial> cargo test -p rtlsdr-nusb --test hardware -- --ignored --nocapture --test-threads=1
 ```
 
+Application release discovery has deterministic offline fixtures in `release_check.rs`:
+strict SemVer and eligibility, complete/failed pagination, malformed metadata and bounds,
+rate-limit timing, monotonic freshness, stale retention/recovery, simultaneous requests and
+CLI output. `store.rs` tests the shared HTTP response wrapper against loopback sockets;
+existing plugin/interface tests protect their selection/install policy. Dashboard render
+assertions cover stale badges, timestamps, errors and manual controls. No GitHub token,
+production inputs or live release dependency is needed. The optional ignored
+`live_stable_releases` test contacts GitHub deliberately; it is not part of offline validation.
+
 ### The call store on PostgreSQL
 
 The call store's tests run on SQLite always, and on PostgreSQL too when `TRP_PG_URL` names a

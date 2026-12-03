@@ -1989,6 +1989,11 @@ hub skips the oldest without notice.
 | Plugins and interfaces | `plugins`, `addPlugin`, `removePlugin`, `pluginAction`, `interfaces`, `addInterface`, `removeInterface`; their stores: `store {kind, refresh?}`, `install {kind, id}` or `{kind, repository, tag?}` (progress in `installProgress {kind, key, id, stage, message}`), `kind` `plugin` or `interface` |
 | Keys | `unlockKeys {source, password}`, `lockKeys {source}` (key containers without a password file) |
 
+The native `checkUpdate` command takes control access and refreshes the shared application
+release checker without blocking the connection or monitor. Its status is additive in
+`host.platform.releaseCheck`; [Application release checks](../api/README.md#application-release-checks)
+defines freshness and failure behavior. It performs no installation.
+
 ### 14.4 Live audio frame
 
 | Bytes | Type | Field |
@@ -2095,6 +2100,7 @@ greeting. Secrets are 32 random bytes (`trp_` + hex), stored as SHA-256; `create
 | Log format | `trunk-app/src/log.rs`, `trunk-pro/src/logging.rs` |
 | Analysis tools (`trunk-pro tool` cc / voice / frames / p2 / snr / dmr / nxdn …) | `trunk-pro/src/tool.rs`, `toolkit.rs` (what they share), `snrtool.rs`, `dmrtool.rs`, `nxdntool.rs` |
 | Plugin host | `trunk-pro/src/plugins/` |
+| Application release discovery | `trunk-pro/src/release_check.rs` (strict stable selection, bounded pagination, check status and coalescing; CLI and monitor share it), `store.rs` (bounded HTTP transport) |
 | Stores (plugins and interfaces) | `trunk-pro/src/store.rs`, `plugins/store.rs`, `interfaces/` |
 | Plugin protocol and SDK | `trunk-recorder-plugin/src/` |
 | Config in the UI, Trunk Recorder import | `web/src/config.ts`, `web/src/Setup.tsx`; the rules it applies are the recorder's, as WebAssembly: `trunk-web/src/rules.rs` → `web/src/rules.ts` |

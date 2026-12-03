@@ -260,10 +260,41 @@ pub fn announce(hub: &Hub, kind: StoreKind) -> impl Fn(Progress) + '_ {
     move |p| publish(hub, ToClient::InstallProgress { kind, key: p.key.into(), id: p.id.into(), stage: p.stage, message: p.message.map(String::from) })
 }
 
-/// GET `url`: its body, at most `limit` bytes.
+/// A bounded GET, with the metadata release discovery needs. Error status bodies
+/// stay bounded too; callers decide which statuses they understand.
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+    pub body_complete: bool,
+}
+
+fn request(url: &str, timeout: Duration, status_errors: bool) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(status_errors)
+        .user_agent(concat!("trunk-pro/", env!("CARGO_PKG_VERSION"))).build().into();
+    agent.get(url).header("Accept", "application/vnd.github+json, */*").call().map_err(|e| format!("{url}: {e}"))
+}
+
+pub fn get_response(url: &str, limit: u64, timeout: Duration) -> Result<HttpResponse, String> {
+    let mut r = request(url, timeout, false)?;
+    let mut headers = BTreeMap::new();
+    for name in ["link", "retry-after", "x-ratelimit-remaining", "x-ratelimit-reset"] {
+        let values: Vec<_> = r.headers().get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+        if !values.is_empty() { headers.insert(name.to_string(), values.join(", ")); }
+    }
+    let status = r.status().as_u16();
+    // Even a truncated/timed-out error body must not discard Retry-After or
+    // exhausted-quota headers. An unreadable successful body is never JSON [].
+    let read = r.body_mut().with_config().limit(limit).read_to_vec();
+    let body_complete = read.is_ok();
+    let body = read.unwrap_or_default();
+    Ok(HttpResponse { status, headers, body, body_complete })
+}
+
+/// GET `url`: its body, at most `limit` bytes. Keep add-on callers' HTTP-error
+/// behavior, timeout, redirects and download limits as they were.
 pub fn get(url: &str, limit: u64, timeout: Duration) -> Result<Vec<u8>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).user_agent(concat!("trunk-pro/", env!("CARGO_PKG_VERSION"))).build().into();
-    let mut r = agent.get(url).header("Accept", "application/vnd.github+json, */*").call().map_err(|e| format!("{url}: {e}"))?;
+    let mut r = request(url, timeout, true)?;
     r.body_mut().with_config().limit(limit).read_to_vec().map_err(|e| format!("{url}: {e}"))
 }
 
@@ -387,16 +418,6 @@ fn release_json(owner: &str, repo: &str, tag: Option<&str>) -> Result<Value, Str
     };
     let body = get(&api, 4 << 20, Duration::from_secs(20)).map_err(|e| if e.contains("404") { format!("{owner}/{repo} has no {} release", tag.unwrap_or("published")) } else { e })?;
     serde_json::from_slice(&body).map_err(|e| format!("GitHub's answer isn't readable ({e})"))
-}
-
-/// The latest release of `repository`: its tag and its page.
-pub fn latest_release(repository: &str) -> Result<(String, String), String> {
-    let (owner, repo, _) = parse_github(repository)?;
-    let rel = release_json(&owner, &repo, None)?;
-    match (rel["tag_name"].as_str(), rel["html_url"].as_str()) {
-        (Some(tag), Some(url)) => Ok((tag.to_string(), url.to_string())),
-        _ => Err(format!("{owner}/{repo}'s latest release has no tag")),
-    }
 }
 
 fn parse_sums(text: &str) -> BTreeMap<String, String> {
@@ -549,6 +570,32 @@ fn unique() -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Both add-on downloads and application discovery use this transport, but
+    /// only discovery interprets error statuses and rate-limit metadata.
+    #[test]
+    fn bounded_get_preserves_addon_errors_and_release_response_headers() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for status in ["200 OK", "404 Not Found", "429 Too Many Requests", "200 OK", "429 Too Many Requests"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut request = [0; 1024]; stream.read(&mut request).unwrap();
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 5\r\nConnection: close\r\nRetry-After: 120\r\nX-RateLimit-Remaining: 0\r\n\r\nhello").unwrap();
+            }
+        });
+        assert_eq!(get(&url, 10, Duration::from_secs(5)).unwrap(), b"hello");
+        assert!(get(&url, 10, Duration::from_secs(5)).unwrap_err().contains("404"));
+        let response = get_response(&url, 10, Duration::from_secs(5)).unwrap();
+        assert_eq!(response.status, 429); assert_eq!(response.headers["retry-after"], "120"); assert_eq!(response.body, b"hello");
+        assert!(get(&url, 1, Duration::from_secs(5)).is_err());
+        let truncated = get_response(&url, 1, Duration::from_secs(5)).unwrap();
+        assert_eq!(truncated.status, 429); assert_eq!(truncated.headers["retry-after"], "120");
+        assert!(!truncated.body_complete); assert!(truncated.body.is_empty());
+        server.join().unwrap();
+    }
 
     #[test]
     fn versions() {

@@ -380,8 +380,14 @@ the spool, and **Room for** at last week's daily average (and **Per day**). **Ne
 connection: the hosts checked (`monitor.checkHosts`, none by default), with their history minute by
 minute, and each service a plugin reports, with how it answers. Its settings are under the list:
 the **Checks** switch (off: no hosts and no time server are asked), the hosts to check, how often,
-the time server, and **Check for updates** (asks GitHub once a day; a newer release shows beside
-the version in the sidebar). **This computer** shows the system, cores, uptime and anything the
+the time server, and **Automatically check for updates** (GitHub, at start and once a day).
+**Application releases** shows the last attempted and successful checks, freshness, errors and
+retry time. **Check now** is available to control users even with automatic checking off; it
+checks once without changing that setting. Concurrent requests share one check, and the button
+waits for the current check/cooldown. A failed check retains the known release with a **stale**
+sidebar badge; results also become stale after 24 hours. A successful check replaces the old
+result. No successful check yet means unknown, rather than up to date. Version comparison uses
+the declared binary version and does not identify official package provenance. **This computer** shows the system, cores, uptime and anything the
 platform can't measure.
 
 When the app has a store, the page has two tabs, **Computer** (the above) and **Storage**.

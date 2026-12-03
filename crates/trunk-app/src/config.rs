@@ -3170,8 +3170,8 @@ pub struct MonitorSettings {
     /// The clock off by this much or more, ms: a warning, and calls marked
     /// `clock_off` (a problem at 5 s, or 4 times this). Applies at once.
     pub clock_warn_ms: f64,
-    /// Ask GitHub once a day for the app's latest release: the dashboard
-    /// says when there's a newer one. Applies at once.
+    /// Automatically discover stable application releases at start and daily.
+    /// Off still permits an explicit manual check. Applies at once.
     pub check_updates: bool,
 }
 

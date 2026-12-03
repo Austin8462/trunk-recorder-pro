@@ -5,6 +5,8 @@ under `## [<version>]` when the tag `v<version>` is pushed).
 
 ## [Unreleased]
 
+- **Application release checks:** CLI `trunk-pro update check [--json]` and dashboard share strict stable SemVer discovery across paginated GitHub releases. Platform shows check times, freshness, errors and a manual refresh; stale update badges retain their known release. Automatic checking can be off while checking once explicitly. Requests coalesce and honor rate-limit cooldowns. No application installation is performed.
+
 - **SDK 0.21.1** (`trunk-recorder-plugin` on crates.io): `Status::problems` with the SDK's `Problem`, `About` and
   `What`; `Hello::sources` / `Setup::sources` and `Setup::source(id)`; `SourceScope::id` and `title`;
   `VoiceReport::acelp`. Each is new on the wire and read as empty from an older recorder. Rust code that builds these

@@ -855,6 +855,8 @@ pub enum Command {
     AddPlugin { path: String },
     RemovePlugin { id: String },
     Interfaces,
+    /// Ask for a stable application release now (coalesced and rate-limited).
+    CheckUpdate,
     /// A store's list; `refresh` fetches it again now.
     Store { kind: StoreKind, #[serde(default)] refresh: bool },
     /// Install (or update) from a store, or from a GitHub release.

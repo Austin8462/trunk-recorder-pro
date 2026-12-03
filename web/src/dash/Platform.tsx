@@ -1,3 +1,4 @@
+import { ReleaseCheckDetails } from "../ReleaseCheck.tsx";
 // The computer the recorder runs on: CPU (all of it, and ours), memory and
 // its pressure, the disks the calls go to (and how long they'll last at
 // today's rate), the network (what the recorder reaches: the hosts it
@@ -7,7 +8,7 @@
 
 import { useState } from "react";
 import type { ClockInfo, FolderRow, MonitorSettings, PlatformInfo, SeriesData } from "../protocol.ts";
-import { mayEdit, updateConfig, useApp, useTopic, type StatsRange } from "../controller.ts";
+import { mayEdit, transport, updateConfig, useApp, useTopic, type StatsRange } from "../controller.ts";
 import { Card, Choice, Fig, Figs, HeatStrip, Info, LiveSpark, Meter, Ribbon, Stat, TimeSeries, type Level } from "../charts.tsx";
 import { ago, bytes, clockAt, dur, ms, num, pct } from "../fmt.ts";
 import { FOLDER_LABEL, METER_ZONES, PROBLEM_LIGHT, connections, connectionsSummary, folderWhy, platformHealth, problemsOf, total, useHistory, useRanges } from "./data.ts";
@@ -292,6 +293,8 @@ export function PlatformPage() {
         )}
         {v["net/dns"] !== undefined && <Figs inline items={[{ k: "Name lookup", v: num(v["net/dns"], 0), u: "ms" }]} />}
         {s.config?.monitor && mayEdit() && <NetworkSettings m={s.config.monitor} />}
+        {p.releaseCheck && <ReleaseCheckDetails check={p.releaseCheck} automatic={s.config?.monitor?.checkUpdates ?? false}
+          nowS={s.host?.t ?? 0} canRefresh={mayEdit()} onRefresh={() => transport.send({ type: "checkUpdate" })} />}
       </Card>
       <ClockCard c={p.clock} offsets={hist?.["clock/offsetMs"] ?? null} osMissing={missing("clockSynced")} checksOff={!checks} />
       <Card title="This computer">
@@ -362,9 +365,9 @@ function NetworkSettings({ m }: { m: MonitorSettings }) {
         <TextInput className="mono" value={m.timeServer} placeholder="pool.ntp.org" onChange={(t) => set((x) => void (x.timeServer = t))} />
       </Field>
       <Toggle
-        label="Check for updates"
+        label="Automatically check for updates"
         hint="GitHub, once a day"
-        info="Asks github.com for the latest release; a newer one shows beside the version in the sidebar."
+        info="Checks application releases on GitHub; a newer stable release appears in the sidebar."
         checked={m.checkUpdates}
         onChange={(v) => set((x) => void (x.checkUpdates = v))}
       />

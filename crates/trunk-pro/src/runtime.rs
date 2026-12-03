@@ -108,6 +108,8 @@ pub struct Ctx {
     pub config: Mutex<Config>,
     /// The config's version: one more each time it changes ([`Ctx::config_changed`]).
     pub config_version: AtomicU64,
+    /// Application discovery, shared by scheduled and manual dashboard checks.
+    pub release_check: Arc<crate::release_check::Checker>,
     /// Each system's talkgroups and radio names, as kept ([`kept::load_names`]).
     pub names: Mutex<NameLists>,
     pub hub: Hub,

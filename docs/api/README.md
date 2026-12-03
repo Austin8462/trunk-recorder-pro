@@ -1312,3 +1312,44 @@ connections that `subscribe` to them.
 The **browser version** of Trunk Recorder Pro (WebAssembly, no server) speaks
 the same messages between its page and a worker, but has no network API for
 other pages to use.
+
+
+## Application release checks
+
+Native recorders include optional `host.platform.releaseCheck` (see `ReleaseCheck` in
+protocol.ts). It contains `runningVersion`, nullable `runningPrerelease`, `checking`,
+`lastAttemptAt`, `lastSuccessAt`, `freshness` (`never`, `fresh`, `stale`), `latestStable`,
+`comparison` (`newer`, `matching`, `ahead`, `unknown`, `noStable`), `error` and `retryAfter`.
+Times are Unix seconds; null timestamps mean no such check. Latest stable metadata contains
+`id`, `tag`, `version`, `url`, `publishedAt`. Version matches do not establish artifact provenance.
+
+Control access may send `{ "type": "checkUpdate" }`. A `notice` acknowledges starting,
+joining an existing check or waiting for cooldown; the shared result arrives on the ordinary
+`host` heartbeat. It runs once even when `monitor.checkUpdates` is false, without changing
+config. Listen access may read public status, but cannot trigger requests. Older/native and
+browser recorders without `releaseCheck` must not be offered this command.
+
+Only a complete, bounded traversal of published releases replaces the last successful result.
+Selection uses the highest strict stable SemVer: optional single lowercase `v`, no draft,
+GitHub prerelease or SemVer prerelease, build metadata ignored for precedence. Publication
+order and GitHub's `/latest` designation do not decide selection. The traversal follows
+HTTPS GitHub API next links serially, with 100 releases/page, at most 10 pages, 4 MiB/page,
+16 MiB total and a 60-second overall deadline (20 seconds/request). It is not a transactional
+snapshot of concurrently changing releases. Failure of any page/limit preserves the earlier
+result, reports an error and never establishes up-to-date status.
+
+Last-attempt time changes only when a new operation starts, not on coalesced/suppressed
+requests. Last-success time changes only on complete success, including an empty eligible
+set (`noStable`). Failures keep the last successful release and mark it stale immediately;
+otherwise freshness expires at 24 hours. State is process-local and resets on restart.
+The legacy `platform.update` field remains the last known newer release, without freshness.
+Automatic checking off retains known results and stops future scheduled attempts.
+
+Scheduling and freshness use monotonic time. Manual checks bypass the daily interval but
+respect a minimum 60-second cooldown after completion and server `Retry-After` / exhausted
+quota reset headers. Repeated rate limits without a longer server cooldown increase the
+fallback from one minute up to one hour. There are no immediate retries; automatic checks
+retain their daily cadence. `retryAfter` is the earliest allowed manual request, not a
+scheduled retry. Error kinds are `network`, `http`, `rateLimited`, `invalidResponse`,
+`incomplete`, `unavailable`; messages omit raw remote bodies and transport details.
+Application checking is independent of plugin/interface registry, download and installation policy.

@@ -2119,6 +2119,7 @@ async fn command(ctx: &Arc<Ctx>, cmd: Command, listen: &mut Option<Listen>, subs
         Command::ReadTrConfig { path } => tokio::task::spawn_blocking(move || tr_config(&path)).await.ok(),
         Command::ListDir { path } => tokio::task::spawn_blocking(move || dir(&path)).await.ok(),
         Command::Plugins => Some(plugins_list(ctx).await),
+        Command::CheckUpdate => Some(ToClient::Notice { message: ctx.release_check.request().message().into() }),
         Command::Store { kind, refresh } => {
             let ctx2 = ctx.clone();
             tokio::task::spawn_blocking(move || match kind {
@@ -3700,6 +3701,7 @@ mod tests {
             (r#"{"type":"removePlugin","id":"x"}"#, C),
             (r#"{"type":"interfaces"}"#, C),
             (r#"{"type":"store","kind":"plugin"}"#, C),
+            (r#"{"type":"checkUpdate"}"#, C),
             (r#"{"type":"install","kind":"plugin","id":"x"}"#, C),
             (r#"{"type":"addInterface","path":"/x"}"#, C),
             (r#"{"type":"removeInterface","id":"x"}"#, C),

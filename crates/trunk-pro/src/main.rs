@@ -120,6 +120,7 @@ mod kept;
 mod licenses;
 mod logging;
 mod monitor;
+mod release_check;
 mod nxdntool;
 mod p25synth;
 mod paths;
@@ -175,7 +176,7 @@ pub struct Args {
 /// any option, these included (`--start=0`).
 const FLAGS: &[&str] = &[
     "analog-default", "auto-tune", "bursts", "diversity", "dmr-trunk", "frames", "full", "hard-fec", "keep-silent", "kinds", "messages", "no-gain", "no-open",
-    "no-unknown", "osw", "quality", "quiet", "record-encrypted", "repeat", "s16", "separation", "start", "tetra", "threads", "transmissions",
+    "json", "no-unknown", "osw", "quality", "quiet", "record-encrypted", "repeat", "s16", "separation", "start", "tetra", "threads", "transmissions",
 ];
 
 impl Args {
@@ -331,6 +332,9 @@ usage:
       Signing in: add and remove users, each with an access token (its
       secret is printed once), and turn it on or off. A running recorder
       takes the change when it's restarted.
+  trunk-pro update check [--json]
+      Check the invoked binary’s declared version against stable application releases.
+      Read-only: does not install or contact a running recorder.
   trunk-pro --version
 
 Docs: https://github.com/TrunkRecorder/trunk-recorder-pro
@@ -353,6 +357,7 @@ fn main() {
         Some("tune") => tune::cli(&Args::parse(&argv[1..])),
         Some("plugin") => plugins::cli::run(&Args::parse(&argv[1..])),
         Some("interface") => interfaces::cli::run(&Args::parse(&argv[1..])),
+        Some("update") => release_check::cli(&Args::parse(&argv[1..])),
         Some("access") => access::cli::run(&Args::parse(&argv[1..])),
         _ => die(USAGE),
     }
@@ -1138,6 +1143,7 @@ fn serve(a: &Args) {
         config_path: config_path.clone(),
         config: Mutex::new(cfg),
         config_version: std::sync::atomic::AtomicU64::new(1),
+        release_check: Arc::new(Default::default()),
         names: Mutex::new(names),
         hub: hub.clone(),
         lifecycle: Mutex::new(runtime::Lifecycle::default()),

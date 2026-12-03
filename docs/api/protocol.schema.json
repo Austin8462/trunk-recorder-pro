@@ -6022,7 +6022,7 @@
         },
         "checkUpdates": {
           "type": "boolean",
-          "description": "Ask GitHub once a day for the app's latest release: the dashboard says when there's a newer one (default true). Applies at once."
+          "description": "Automatically check stable application releases on GitHub at start and daily (default true). Off still permits an explicit checkUpdate. Applies at once."
         }
       },
       "required": [
@@ -6443,7 +6443,11 @@
               "type": "null"
             }
           ],
-          "description": "A newer release on GitHub than the one running (checked once a day); null when up to date, not checked yet, or `monitor.checkUpdates` is off."
+          "description": "Last known newer stable release. Legacy badge; consult `releaseCheck` for freshness and errors."
+        },
+        "releaseCheck": {
+          "$ref": "#/definitions/ReleaseCheck",
+          "description": "Absent on older recorders and the browser recorder."
         },
         "tetraCodec": {
           "anyOf": [
@@ -8901,6 +8905,140 @@
         }
       },
       "additionalProperties": false
+    },
+    "ReleaseCheck": {
+      "type": "object",
+      "properties": {
+        "runningVersion": {
+          "type": "string"
+        },
+        "runningPrerelease": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "null when the declared version cannot be parsed."
+        },
+        "checking": {
+          "type": "boolean"
+        },
+        "lastAttemptAt": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "lastSuccessAt": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "freshness": {
+          "type": "string",
+          "enum": [
+            "never",
+            "fresh",
+            "stale"
+          ]
+        },
+        "latestStable": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "number"
+                },
+                "tag": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                },
+                "publishedAt": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "id",
+                "tag",
+                "version",
+                "url",
+                "publishedAt"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "comparison": {
+          "type": "string",
+          "enum": [
+            "newer",
+            "matching",
+            "ahead",
+            "unknown",
+            "noStable"
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "network",
+                    "http",
+                    "rateLimited",
+                    "invalidResponse",
+                    "incomplete",
+                    "unavailable"
+                  ]
+                },
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "message"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retryAfter": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "runningVersion",
+        "runningPrerelease",
+        "checking",
+        "lastAttemptAt",
+        "lastSuccessAt",
+        "freshness",
+        "latestStable",
+        "comparison",
+        "error",
+        "retryAfter"
+      ],
+      "additionalProperties": false,
+      "description": "Process-local application discovery. A version match does not establish package provenance. Times are Unix seconds. `retryAfter` is the earliest allowed manual attempt, not a scheduled retry. Only a complete traversal replaces `latestStable`."
     },
     "Route": {
       "type": "object",
@@ -12624,6 +12762,19 @@
           "required": [
             "type",
             "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "checkUpdate"
+            }
+          },
+          "required": [
+            "type"
           ],
           "additionalProperties": false
         },

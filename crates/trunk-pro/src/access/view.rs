@@ -161,13 +161,14 @@ mod tests {
     #[test]
     fn listen_is_sent_the_hosts_figures_and_no_places() {
         let full = trunk_app::protocol::body(json!({ "t": 1.5, "values": { "plat/cpu": 3 }, "platform": {
-            "os": "macOS", "disks": [{ "name": "recordings", "path": "/Users/MARK-me/calls", "mount": "/Users/MARK-me", "totalBytes": 100, "freeBytes": 40 }],
+            "os": "macOS", "releaseCheck": serde_json::to_value(crate::release_check::Checker::default().status()).unwrap(), "disks": [{ "name": "recordings", "path": "/Users/MARK-me/calls", "mount": "/Users/MARK-me", "totalBytes": 100, "freeBytes": 40 }],
             "folders": [{ "name": "recordings", "path": "/Users/MARK-me/calls", "ok": false, "why": "Not a folder", "detail": "/Users/MARK-me/calls: not a directory", "fix": "Remove /Users/MARK-me/calls", "lost": 2 }],
             "spotlight": { "path": "/Users/MARK-me/calls", "state": "indexed", "why": "10 files" } },
             "problems": [{ "about": { "of": "plugin", "id": "MARK-plugin" }, "level": "error", "what": { "kind": "serviceDown", "name": "MARK-service", "error": "" }, "since": 1 },
                          { "about": { "of": "disk", "id": "recordings" }, "level": "warning", "what": { "kind": "diskFull", "usedPct": 92 }, "since": 1 }] }));
         let sent = serde_json::Value::Object(listen_host(&full));
         assert!(!sent.to_string().contains("MARK-"), "{sent}");
+        assert_eq!(sent["platform"]["releaseCheck"]["freshness"], "never", "public release status is safe for listen users");
         assert_eq!((&sent["t"], &sent["values"]["plat/cpu"], &sent["platform"]["os"]), (&json!(1.5), &json!(3), &json!("macOS")));
         assert_eq!((&sent["platform"]["disks"][0]["freeBytes"], &sent["platform"]["disks"][0]["name"]), (&json!(40), &json!("recordings")));
         assert_eq!((&sent["platform"]["folders"][0]["why"], &sent["platform"]["folders"][0]["lost"], &sent["platform"]["folders"][0]["ok"]), (&json!("Not a folder"), &json!(2), &json!(false)));

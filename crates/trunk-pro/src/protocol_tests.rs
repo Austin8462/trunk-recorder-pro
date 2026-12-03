@@ -474,6 +474,7 @@ pub(crate) fn ctx_with(mut cfg: Config, dir: &Path, db: impl FnOnce(crate::runti
         config_path: dir.join("config.json"),
         config: Mutex::new(cfg),
         config_version: std::sync::atomic::AtomicU64::new(1),
+        release_check: Arc::new(Default::default()),
         names: Mutex::new(Default::default()),
         hub: hub.clone(),
         lifecycle: Mutex::new(crate::runtime::Lifecycle::default()),
@@ -783,6 +784,7 @@ fn messages_to_the_recorder() {
         json!({ "type": "install", "kind": "plugin", "id": "openmhz" }),
         json!({ "type": "install", "kind": "interface", "repository": "someone/ui", "tag": "v1.0.0" }),
         json!({ "type": "store", "kind": "plugin", "refresh": true }),
+        json!({ "type": "checkUpdate" }),
         json!({ "type": "subscribe", "topics": ["spectrum:0", "rf:0", "decode:dcfd", "log", "platform"] }),
         json!({ "type": "statsQuery", "id": 1, "series": ["sys/dcfd/cc/*"], "range": "24h", "points": 200 }),
         json!({ "type": "statsQuery", "id": 2, "series": ["plat/cpu"], "from": 1_750_000_000, "to": 1_750_086_400 }),
@@ -959,4 +961,15 @@ fn node_health_examples_read_and_write_back_unchanged() {
         let report: trunk_recorder_plugin::health::Report = serde_json::from_value(sent.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(serde_json::to_value(&report).unwrap(), sent, "{name} comes back as it was");
     }
+}
+
+#[test]
+fn application_release_status_matches_the_schema() {
+    let status = serde_json::to_value(crate::release_check::Checker::default().status()).unwrap();
+    let mut shape = schema()["definitions"]["ReleaseCheck"].clone();
+    shape["definitions"] = schema()["definitions"].clone();
+    let validator = jsonschema::draft7::new(&shape).unwrap();
+    assert!(validator.is_valid(&status), "{status}");
+    check("ToRecorder", &json!({ "type": "checkUpdate" })).unwrap();
+    assert_eq!(Command::parse(r#"{"type":"checkUpdate"}"#).unwrap().needs(), crate::config::ApiAccess::Control);
 }

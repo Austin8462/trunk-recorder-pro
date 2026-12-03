@@ -32,6 +32,7 @@ tools. Most people only ever run `trunk-pro` with no arguments and do the rest i
 | [`rolloff`](#rolloff) | Measure how a radio's band edges sag, and the guard band to use |
 | [`tune`](#tune) | Find a radio's best gain on a recorder that is recording |
 | [`tool …`](#tool) | Diagnostics: one channel's decode, scans, re-vocoding; [developer tools](developer/tools.md) too |
+| [`update check`](#update-check) | Check stable application releases without installing |
 | [`plugin …`](#plugin) | Find, install, update, remove and test plugins |
 | [`interface …`](#interface) | Find, install, update and remove interfaces, or add a folder of your own |
 | [`access …`](#access) | Signing in: users and their access tokens, and turning it on or off |
@@ -604,6 +605,25 @@ Finds the in-band tones in saved calls as a call's are found while recording: DT
 progress and single tones, from a digital call's vocoder frames or an analog call's audio. With
 `--patterns`, the pages, alert tones and digit strings they make up instead, as the call JSON's
 `tone_patterns` (JSON lines). See [Signals](guides/signals.md).
+
+## update check
+
+```bash
+trunk-pro update check [--json]
+```
+
+Read-only discovery of stable application releases from TrunkRecorder/trunk-recorder-pro
+on GitHub, compared with the **invoked binary's declared version**. No running recorder,
+config, radios or database are opened; nothing is downloaded or installed. This does not
+refresh a separate running recorder's dashboard.
+
+`--json` returns the same release/check-status shape as the dashboard's
+[`platform.releaseCheck`](api/README.md#application-release-checks), including attempt/success
+Unix timestamps, freshness, errors and the earliest retry time. A complete successful check
+exits zero whether a newer release exists; a failed or incomplete check exits 1. A version
+match does not prove that the binary is an official release package. Prerelease versions are
+identified, and a version ahead of the stable release never recommends a downgrade.
+Each invocation has its own state; no persistent or cross-process cache is created.
 
 ## plugin
 

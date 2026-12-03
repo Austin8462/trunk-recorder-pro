@@ -1,3 +1,4 @@
+import { releaseBadge, UpdateBadge } from "./ReleaseCheck.tsx";
 // The dashboard's frame: the sections on the left (each with a light for
 // how it's doing), the recorder's controls on top, the section below.
 
@@ -136,8 +137,8 @@ export function App() {
   const own = usePluginPages();
   // The lights: recomputed with what they depend on, a few times a second at most.
   const health = useSelect((x) => pageHealth(x), (a, b) => Object.keys(a).every((k) => a[k].level === b[k].level && a[k].why === b[k].why));
-  // Only re-renders when a release actually shows up (or goes away), not every `host` tick.
-  const update = useSelect((x) => x.host?.platform.update ?? null, (a, b) => a?.version === b?.version);
+  // Version, URL and freshness can change independently.
+  const update = useSelect((x) => releaseBadge(x.host?.platform), (a, b) => a?.version === b?.version && a?.url === b?.url && a?.stale === b?.stale && a?.title === b?.title);
   const running = isRecording(s.phase);
   // The browser build records in this tab: keep the screen (and so the tab) awake.
   useWakeLock(!!web && running);
@@ -175,11 +176,7 @@ export function App() {
             <b>Trunk Recorder Pro</b>
             <span className="muted small">
               {s.version ? `v${s.version}` : ""}
-              {update && (
-                <a className="badge update" href={update.url} target="_blank" rel="noreferrer" title="A newer release, on GitHub">
-                  v{update.version} available
-                </a>
-              )}
+              <UpdateBadge badge={update} />
             </span>
           </div>
         </div>

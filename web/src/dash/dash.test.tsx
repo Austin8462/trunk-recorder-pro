@@ -525,7 +525,7 @@ test("Platform: the daily look for a newer release is on by default, switched on
   setView("platform");
   host({ os: synced });
   assert.equal(snapshot().config!.monitor!.checkUpdates, true);
-  assert.match(text(renderToString(<PlatformPage />)), /Check for updates.*GitHub, once a day/);
+  assert.match(text(renderToString(<PlatformPage />)), /Automatically check for updates.*GitHub, once a day/);
 });
 
 test("Platform: the connections are the hosts checked and the plugins' services; none checked by default (#148)", () => {
@@ -1008,4 +1008,22 @@ test("History spans: a week from memory or files; further as the store keeps the
   assert.equal(spans(store), "1h 24h 7d 30d 90d 1y", "a year by default");
   assert.equal(spans({ ...store, backend: "postgres", statsDays: 90 }), "1h 24h 7d 30d 90d");
   assert.equal(spans({ ...store, statsDays: 0 }), "1h 24h 7d 30d 90d 1y", "0: all of it");
+});
+
+
+test("Platform: release status retains stale results and manual checking while automatic checks are off", () => {
+  twoSites(); setView("platform"); host({ os: synced });
+  const c = snapshot().config!; c.monitor!.checkUpdates = false;
+  transport.onMessage({ type: "config", config: c, version: 2 });
+  const h = snapshot().host!;
+  transport.onMessage({ type: "host", ...h, platform: { ...h.platform, releaseCheck: {
+    runningVersion: "0.5.3", runningPrerelease: false, checking: false, lastAttemptAt: 200, lastSuccessAt: 100, freshness: "stale",
+    latestStable: { id: 1, tag: "v0.6.2", version: "0.6.2", url: "https://github.com/TrunkRecorder/trunk-recorder-pro/releases/tag/v0.6.2", publishedAt: 1 },
+    comparison: "newer", error: { kind: "network", message: "Could not reach GitHub" }, retryAfter: null,
+  } } });
+  const html = renderToString(<PlatformPage />);
+  assert.match(text(html), /Stale result.*Automatic checks off.*Last known stable.*Last attempted check:.*Last successful check:.*Check failed: Could not reach GitHub.*Check now/);
+  assert.doesNotMatch(html, /disabled=""[^>]*>Check now/);
+  // The richer protocol is optional: an older recorder offers no unsupported action.
+  host({ os: synced }); assert.doesNotMatch(renderToString(<PlatformPage />), />Check now<\/button>|Last successful check/);
 });

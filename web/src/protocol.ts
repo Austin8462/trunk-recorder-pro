@@ -697,7 +697,7 @@ export interface MonitorSettings {
   timeServer: string;
   /** The clock off by this much or more, ms: a warning, and calls marked clock_off (a problem at 5 s, or 4 times this). */
   clockWarnMs: number;
-  /** Ask GitHub once a day for the app's latest release: the dashboard says when there's a newer one (default true). Applies at once. */
+  /** Automatically check stable application releases on GitHub at start and daily (default true). Off still permits an explicit checkUpdate. Applies at once. */
   checkUpdates: boolean;
 }
 
@@ -2295,6 +2295,24 @@ export interface Reach {
   routes: Route[];
 }
 
+/** Process-local application discovery. A version match does not establish package provenance.
+ * Times are Unix seconds. `retryAfter` is the earliest allowed manual attempt,
+ * not a scheduled retry. Only a complete traversal replaces `latestStable`.
+ */
+export interface ReleaseCheck {
+  runningVersion: string;
+  /** null when the declared version cannot be parsed. */
+  runningPrerelease: boolean | null;
+  checking: boolean;
+  lastAttemptAt: number | null;
+  lastSuccessAt: number | null;
+  freshness: "never" | "fresh" | "stale";
+  latestStable: { id: number; tag: string; version: string; url: string; publishedAt: number } | null;
+  comparison: "newer" | "matching" | "ahead" | "unknown" | "noStable";
+  error: { kind: "network" | "http" | "rateLimited" | "invalidResponse" | "incomplete" | "unavailable"; message: string } | null;
+  retryAfter: number | null;
+}
+
 /** The computer, as last sampled (desktop app). Missing values are listed in `unavailable`. */
 export interface PlatformInfo {
   os: string;
@@ -2311,8 +2329,10 @@ export interface PlatformInfo {
   folders?: FolderRow[];
   /** macOS: whether Spotlight indexes the recordings folder (null: not checked yet, or not macOS; not sent to listen-only connections). */
   spotlight?: { path: string; state: "indexed" | "excluded" | "unknown"; why: string } | null;
-  /** A newer release on GitHub than the one running (checked once a day); null when up to date, not checked yet, or `monitor.checkUpdates` is off. */
+  /** Last known newer stable release. Legacy badge; consult `releaseCheck` for freshness and errors. */
   update?: { version: string; url: string } | null;
+  /** Absent on older recorders and the browser recorder. */
+  releaseCheck?: ReleaseCheck;
   /** With a TETRA system set up: where the recorder looks for its speech codec's tables (ETSI's EN 300 395-2 archive) and whether they're there (looked for every 30 s); null without one. */
   tetraCodec?: { folder: string; found: boolean; problem: string | null } | null;
   probes: ProbeRow[];
@@ -2999,6 +3019,7 @@ export type ToRecorder =
   | { type: "removePlugin"; id: string }
   /** A store's list (the plugins' registry, or the interfaces'); `refresh` fetches it again now. */
   | { type: "store"; kind: StoreKind; refresh?: boolean }
+  | { type: "checkUpdate" }
   /** Install (or update) a plugin or interface from its store. A new interface is served at once on the next free port. */
   | { type: "install"; kind: StoreKind; id: string }
   /** Install from a GitHub release that isn't in the store (its latest, or `tag`); an interface may only listen until given control. */
