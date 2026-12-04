@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { renderToString } from "react-dom/server";
 import type { ReleaseCheck, ReleaseEntry, ReleaseHistoryPage, ReleaseNote } from "./protocol.ts";
-import { ReleaseLocalFacts, ReleaseReviewModel, ReleaseRow, ReviewList, type ReviewState } from "./ReleaseReview.tsx";
+import { ReleaseLocalFacts, ReleaseReviewScope, ReleaseReviewModel, ReleaseRow, ReviewList, type ReviewState } from "./ReleaseReview.tsx";
 
 const entry = (id: number): ReleaseEntry => ({ id, tag: `v1.0.${id}`, version: `1.0.${id}`, url: `https://github.com/TrunkRecorder/trunk-recorder-pro/releases/tag/v1.0.${id}`, publishedAt: 1000,
   title: "Publisher's release title", titleTruncated: false, notesTruncated: false });
@@ -73,7 +73,7 @@ test("review refuses a mismatched success page and reports timeouts without call
   assert.equal(failed.snapshot().page, null);
 });
 
-test("published notes remain escaped inert source text, with absence and truncation independent of complete scanning", () => {
+test("published notes retain inert HTML and complete source, with absence and truncation independent of complete scanning", () => {
   const body = '<script>alert(1)</script>\n![remote](https://evil.example/image)\n<a href="javascript:alert(1)">link</a>';
   const html = renderToString(<ReleaseRow entry={{ ...entry(1), title: "<img src=x>", notesTruncated: true }} selected state={{ loading: false, note: note("one", 1, body) }} onExpand={() => {}} />);
   assert.match(html, /&lt;script&gt;/); assert.match(html, /&lt;img src=x&gt;/);
@@ -129,4 +129,10 @@ test("same-snapshot reload resets expanded rows and refetches notes without an i
   assert.notEqual(row().key, connected, "disconnect also closes details before discarding their notes");
   const offline = ReviewList({ state: model.snapshot(), readable: false, onMore() {}, onExpand() {} });
   assert.match(renderToString(offline), /aria-disabled="true"/);
+});
+
+test("review explicitly identifies the current read-only capability without an install control", () => {
+  const html = renderToString(<ReleaseReviewScope />);
+  assert.match(text(html), /Release review only.*Application installation is not available yet/);
+  assert.doesNotMatch(html, /<button/);
 });

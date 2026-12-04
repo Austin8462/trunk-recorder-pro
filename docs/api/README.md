@@ -1382,8 +1382,9 @@ The latest tie remains the greatest release ID. The running tag need not still e
 
 `releaseNotesResult { id, note, error }` returns `ReleaseNote`: snapshot ID, release ID,
 bounded source `body`, `notesTruncated` and validated source URL. Metadata includes title,
-`titleTruncated`, original tag and publication time. Render bodies as escaped plain text,
-never executable HTML or automatically fetched images. Empty bodies mean no notes published.
+`titleTruncated`, original tag and publication time. Clients may show escaped source or safely formatted Markdown,
+never executable HTML or automatically fetched images. Bound formatting work and validate
+links; preserve the original cached text, source link and explicit truncation state. Empty bodies mean no notes published.
 
 Errors are `unavailable` (no successful snapshot), `snapshotChanged` (requested ID replaced)
 or `invalidRequest` (invalid cursor/release ID); page/note is then null. A cursor requires

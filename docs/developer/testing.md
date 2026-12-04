@@ -53,7 +53,8 @@ equal-precedence counts, missing running tags, date-independent version order, s
 replacement, cache-only concurrent readers, Unicode/JSON escaping budgets and explicit empty
 replacement. Protocol/role fixtures cover cached listen reads versus control refresh/config.
 UI regressions exercise pinned pages/notes, reconnect/late replies, old-server fallback,
-escaped malicious note text, pagination counts, truthful unknowns and Updates navigation.
+inert malicious HTML/images and unsafe links, bounded Markdown/source previews, long-note
+expansion, pagination counts, truthful unknowns and Updates navigation.
 `store.rs` tests the shared HTTP response wrapper against loopback sockets;
 existing plugin/interface tests protect their selection/install policy. Dashboard render
 assertions cover stale badges, timestamps, errors and manual controls. No GitHub token,

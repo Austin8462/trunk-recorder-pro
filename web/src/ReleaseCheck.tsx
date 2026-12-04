@@ -27,14 +27,23 @@ export function ReleaseCheckDetails({ check: c, automatic, nowS, canRefresh, onR
     newer: "A newer stable release is available.", matching: "The declared version matches the latest stable release.",
     ahead: "The declared version is ahead of the latest stable release.", unknown: "Version comparison unknown.", noStable: "No eligible stable release found.",
   }[c.comparison];
-  return <div className="small">
-    <p><b>Application releases</b> · {c.checking ? "Checking…" : c.freshness === "never" ? "Not checked successfully" : c.freshness === "stale" ? "Stale result" : "Fresh result"}</p>
-    <p>{automatic ? "Automatic checks: once a day." : "Automatic checks off."} {c.lastSuccessAt !== null && comparison}</p>
-    {c.latestStable && <p>Last known stable: <a href={c.latestStable.url} target="_blank" rel="noreferrer">v{c.latestStable.version}</a></p>}
-    <p>Last attempted check: {at(c.lastAttemptAt)}<br />Last successful check: {at(c.lastSuccessAt)}</p>
+  return <div className="release-status">
+    <p className="release-status-line"><span className={`chip${c.error || c.freshness === "stale" ? " warn" : ""}`}>
+      {c.checking ? "Checking…" : c.freshness === "never" ? "Not checked successfully" : c.freshness === "stale" ? "Stale result" : "Fresh result"}
+    </span> {c.lastSuccessAt !== null && comparison}</p>
+    <p className="small muted">{automatic ? "Automatic checks: once a day." : "Automatic checks off."}</p>
     {c.error && <p role="status">Check failed: {c.error.message}</p>}
-    {paused && <p>Retry no earlier than {at(c.retryAfter)}.</p>}
-    {canRefresh && <button type="button" disabled={c.checking || paused} onClick={onRefresh}>{c.checking ? "Checking…" : "Check now"}</button>}
-    <p className="muted">Declared version: {c.runningVersion}{c.runningPrerelease ? " (prerelease)" : ""}. Version comparison does not establish official package provenance.</p>
+    {paused && <p className="small">Retry no earlier than {at(c.retryAfter)}.</p>}
+    {canRefresh && <button className="btn" type="button" disabled={c.checking || paused} onClick={onRefresh}>{c.checking ? "Checking…" : "Check now"}</button>}
+    <details className="release-check-meta small"><summary>Check details</summary>
+      {c.latestStable && <p>Last known stable: <a href={c.latestStable.url} target="_blank" rel="noreferrer">v{c.latestStable.version}</a></p>}
+      <dl><dt>Last attempted check:</dt><dd>{at(c.lastAttemptAt)}</dd><dt>Last successful check:</dt><dd>{at(c.lastSuccessAt)}</dd></dl>
+      <p className="muted">Declared version: {c.runningVersion}{c.runningPrerelease ? " (prerelease)" : ""}. Version comparison does not establish official package provenance.</p>
+    </details>
   </div>;
+}
+
+/** A dismissible acknowledgement must not look like live progress after the scan ends. */
+export function releaseCheckNotice(notice: string | null) {
+  return notice === "Checking for a stable application release…" ? "Release check requested. See Platform → Updates for the result." : notice;
 }

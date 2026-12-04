@@ -410,8 +410,11 @@ Network's application release link and the supported sidebar update badge open *
 
 ### Updates
 
-**Application updates** shows the declared running version, latest stable release, last
-attempted/successful checks, freshness, errors and retry time. **Check now** takes control
+**Application updates** is labeled **Release review only**: application installation is not
+available here. It shows the declared running version, latest stable release, freshness,
+errors and retry time. Expand **Check details** for attempted/successful check times and
+declared-version provenance. The dismissible check acknowledgement stays an acknowledgement,
+not a live progress indicator. **Check now** takes control
 access and works with **Automatically check for updates** off. The setting appears here once;
 network monitoring remains independent. Concurrent requests share one scan and respect the
 server's cooldown. A failed check keeps the known result and marks it stale; results also
@@ -426,9 +429,11 @@ that the running binary is an official package.
 
 Opening this view, expanding notes and **Show remaining releases** read the recorder's cache
 without contacting GitHub. **Complete scan** means every upstream page in the bounded scan
-succeeded; displayed-row counts and shortened notes are separate. Source titles and notes
-are shown as text with their original GitHub release links. Empty notes and truncation are
-explicit. Removed historical releases cannot be recovered from the current upstream list.
+succeeded; displayed-row counts and shortened notes are separate. Source titles stay text; notes format Markdown headings, lists, emphasis, code and explicit
+HTTPS links. Raw HTML is inert and images never load automatically. Long notes start with
+a preview: **Show full notes** / **Show less** changes only presentation, while **View Markdown
+source** retains the complete cached text. Large or complex formatting falls back to source.
+Original GitHub links, empty notes and backend truncation remain explicit. Removed historical releases cannot be recovered from the current upstream list.
 
 The view pins one snapshot. If new information arrives, expanded rows keep their original
 context until **Reload cached view** selects the replacement. A replaced cursor or note

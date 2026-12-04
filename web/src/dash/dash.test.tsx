@@ -1080,7 +1080,7 @@ test("Platform: release status retains stale results and manual checking while a
     comparison: "newer", error: { kind: "network", message: "Could not reach GitHub" }, retryAfter: null,
   } } });
   const html = renderToString(<PlatformPage />);
-  assert.match(text(html), /Stale result.*Automatic checks off.*Last known stable.*Last attempted check:.*Last successful check:.*Check failed: Could not reach GitHub.*Check now/);
+  for (const value of ["Stale result", "Automatic checks off", "Last known stable", "Last attempted check:", "Last successful check:", "Check failed: Could not reach GitHub", "Check now", "Check details"]) assert.ok(text(html).includes(value), value);
   assert.doesNotMatch(html, /disabled=""[^>]*>Check now/);
   assert.match(text(html), /Automatically check for updates.*GitHub, once a day/);
   assert.equal((text(html).match(/Automatically check for updates/g) ?? []).length, 1);

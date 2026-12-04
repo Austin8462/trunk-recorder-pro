@@ -5,7 +5,7 @@ under `## [<version>]` when the tag `v<version>` is pushed).
 
 ## [Unreleased]
 
-- **Application release review:** Platform → Updates shows the shared stable release catalogue and intervening source notes, with complete-scan counts, cached pagination and snapshot-safe review. Notes are escaped text; freshness, failures and manual/automatic check permissions remain explicit. Compatibility and package provenance are not inferred, and no installation is performed.
+- **Application release review:** Platform → Updates shows the shared stable release catalogue and intervening source notes, with complete-scan counts, cached pagination and snapshot-safe review. Notes format Markdown safely, retain their source and offer a long-note preview; the page identifies its current read-only scope. Freshness, failures and manual/automatic check permissions remain explicit. Compatibility and package provenance are not inferred, and no installation is performed.
 
 - **Application release checks:** CLI `trunk-pro update check [--json]` and dashboard share strict stable SemVer discovery across paginated GitHub releases. Platform shows check times, freshness, errors and a manual refresh; stale update badges retain their known release. Automatic checking can be off while checking once explicitly. Requests coalesce and honor rate-limit cooldowns. No application installation is performed.
 - **A copy cut short by the next transmission is found to be a duplicate again** (#231). A site's copy was weighed

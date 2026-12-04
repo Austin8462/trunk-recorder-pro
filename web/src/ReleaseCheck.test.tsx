@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { renderToString } from "react-dom/server";
 import type { PlatformInfo, ReleaseCheck } from "./protocol.ts";
-import { releaseBadge, ReleaseCheckDetails, UpdateBadge } from "./ReleaseCheck.tsx";
+import { releaseBadge, releaseCheckNotice, ReleaseCheckDetails, UpdateBadge } from "./ReleaseCheck.tsx";
 
 const stable = { id: 2, tag: "v0.6.2", version: "0.6.2", url: "https://github.com/TrunkRecorder/trunk-recorder-pro/releases/tag/v0.6.2", publishedAt: 1 };
 const check = (patch: Partial<ReleaseCheck> = {}): ReleaseCheck => ({ runningVersion: "0.5.3", runningPrerelease: false, checking: false, lastAttemptAt: 900, lastSuccessAt: 900,
@@ -30,7 +30,7 @@ test("release status: errors, timestamps, stale age and explicit refresh with au
   let requests = 0;
   const props = { check: check({ freshness: "stale", lastAttemptAt: 1000, error: { kind: "incomplete", message: "Incomplete release history" } }), automatic: false, nowS: 1000, canRefresh: true, onRefresh: () => requests++ };
   const html = renderToString(<ReleaseCheckDetails {...props} />);
-  assert.match(text(html), /Stale result.*Automatic checks off.*Last known stable.*Last attempted check:.*Last successful check:.*Check failed: Incomplete release history.*Check now/);
+  for (const value of ["Stale result", "Automatic checks off", "Last known stable", "Last attempted check:", "Last successful check:", "Check failed: Incomplete release history", "Check now", "Check details"]) assert.ok(text(html).includes(value), value);
   assert.doesNotMatch(html, /disabled/);
   // Inspect the actual action, not a separate copy of its handler.
   const node = ReleaseCheckDetails(props);
@@ -64,4 +64,11 @@ test("capable native badge opens Updates; older checkers retain the external Git
   node.props.onClick({ button: 0, preventDefault: () => prevented++ });
   node.props.onClick({ button: 0, ctrlKey: true, preventDefault: () => prevented++ });
   assert.equal(reviews, 1); assert.equal(prevented, 1, "ordinary navigation uses the app router; modified clicks keep link behavior");
+});
+
+test("release start acknowledgements cannot remain a false live progress indicator", () => {
+  assert.equal(releaseCheckNotice("Checking for a stable application release…"), "Release check requested. See Platform → Updates for the result.");
+  assert.equal(releaseCheckNotice("Rate limit reached; try later."), "Rate limit reached; try later.");
+  assert.equal(releaseCheckNotice("Another operation completed."), "Another operation completed.");
+  assert.equal(releaseCheckNotice(null), null);
 });

@@ -1,4 +1,4 @@
-import { releaseBadge, UpdateBadge } from "./ReleaseCheck.tsx";
+import { releaseBadge, releaseCheckNotice, UpdateBadge } from "./ReleaseCheck.tsx";
 // The dashboard's frame: the sections on the left (each with a light for
 // how it's doing), the recorder's controls on top, the section below.
 
@@ -239,7 +239,7 @@ export function App() {
           )}
           {s.notice && (
             <div className="banner" role="status">
-              <span>{s.notice}</span>
+              <span>{releaseCheckNotice(s.notice)}</span>
               <button className="btn ghost small" onClick={() => setNotice(null)}>
                 OK
               </button>

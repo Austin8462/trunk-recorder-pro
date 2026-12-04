@@ -4,6 +4,7 @@ import { can, mayEdit, releaseHistory, releaseNotes, setView, transport, updateC
 import { BackBar, Card, Figs, Info } from "./charts.tsx";
 import { Toggle } from "./inputs.tsx";
 import { ReleaseCheckDetails } from "./ReleaseCheck.tsx";
+import { ReleaseNotes } from "./ReleaseNotes.tsx";
 
 type QueryError = { type: "error"; message: string };
 type NoteState = { loading: boolean; note?: ReleaseNote; error?: string };
@@ -79,7 +80,7 @@ export function ReleaseRow({ entry: e, selected, state, onExpand, disabled = fal
     <div className="release-body">
       {e.tag !== `v${e.version}` && <p className="small muted">Published tag: {e.tag}</p>}
       {!state || state.loading ? <p role="status">Reading cached notes…</p> : state.error ? <p role="status">{state.error}</p> : state.note && <>
-        {state.note.body ? <pre className="release-notes">{state.note.body}</pre> : <p className="muted">No release notes published.</p>}
+        {state.note.body ? <ReleaseNotes body={state.note.body} /> : <p className="muted">No release notes published.</p>}
       </>}
       {(e.notesTruncated || state?.note?.notesTruncated) && <p className="small">Notes shortened in this view. Read the full source on GitHub.</p>}
       <a href={e.url} target="_blank" rel="noreferrer">Open release on GitHub</a>
@@ -112,6 +113,10 @@ export function ReleaseLocalFacts({ check, os, arch }: { check?: ReleaseCheck; o
   </Card>;
 }
 
+export function ReleaseReviewScope() {
+  return <p className="release-scope small"><span className="chip">Release review only</span> Application installation is not available yet.</p>;
+}
+
 export function ReleaseUpdates() {
   const s = useApp();
   const c = s.host?.platform.releaseCheck;
@@ -135,6 +140,7 @@ export function ReleaseUpdates() {
   return <div className="release-review">
     {review && <BackBar to="Back to updates" onBack={() => setView("platform", "updates")} />}
     <Card title={review ? "Review changes" : "Application updates"}>
+      <ReleaseReviewScope />
       <Figs items={[{ k: "Running · declared", v: check?.runningVersion ?? s.version ?? "Unknown" }, { k: "Latest stable", v: check?.latestStable ? `v${check.latestStable.version}` : check?.comparison === "noStable" || check?.history?.releaseCount === 0 ? "None" : "Unknown" }, { k: "Channel", v: "Stable" }]} />
       {check ? <ReleaseCheckDetails check={{ ...check, checking: c?.checking ?? check.checking, retryAfter: c?.retryAfter ?? check.retryAfter }} automatic={automatic} nowS={s.host?.t ?? 0} canRefresh={mayEdit() && s.connected} onRefresh={() => transport.send({ type: "checkUpdate" })} /> :
         <p className="muted">This recorder does not report detailed release checks. <a href="https://github.com/TrunkRecorder/trunk-recorder-pro/releases" target="_blank" rel="noreferrer">View releases on GitHub</a></p>}
