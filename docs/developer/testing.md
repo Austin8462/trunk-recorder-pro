@@ -153,3 +153,56 @@ trunk-pro tool snr <capture.cu8> --center Hz --rate Hz --freq Hz --kind dmr|p25|
 `perf/gate.py` counts the instructions each stage takes, and CI's `perf` job fails when one is more
 than 2 % above `perf/baseline.json`. How to compare two builds locally and when to update the
 baseline: [CPU cost](README.md#cpu-cost).
+
+## Airspy rate reproduction (no hardware)
+
+The v0.5.0 development fixture in `trunk-pro/src/sdr/airspy_rate.rs` compares
+2.5 and 10 MS/s through the real `Sink`, `Inbox`, `RealToIq`, channelizer and
+voice decoders, using synthetic inputs only. Run the larger measurements in a
+release build, sequentially so they do not time each other:
+
+```bash
+cargo test --release -p trunk-pro --locked callback_losses_use_iq_units -- --nocapture
+cargo test --release -p trunk-pro --locked same_stall_overflows -- --nocapture
+cargo test --release -p trunk-pro --locked sdr::airspy_rate::waveform_matrix -- --ignored --nocapture --test-threads=1
+cargo test --release -p trunk-pro --locked sdr::airspy_rate::five_channel_load -- --ignored --nocapture --test-threads=1
+cargo test --release -p trunk-pro --locked sdr::airspy_rate::paced_five_channel_latency -- --ignored --nocapture --test-threads=1
+cargo test --release -p trunk-pro --locked sdr::airspy_rate::adjacent_tone_measurement -- --ignored --nocapture --test-threads=1
+```
+
+The matrix uses known Phase 1 C4FM/CQPSK and Phase 2 voice bits, with the same
+96 kS/s waveform interpolated onto each wideband clock. Direct IQ is compared
+with a 12-bit real IF at twice the IQ rate, at three offsets including
+−887.5 kHz. It requires nonempty voice, correct transmitted payloads, no FEC
+corrections and the same recovered sequence across both rates and input paths.
+The five-channel case measures simultaneous CQPSK voice channels. Synthetic
+voice bits are an integrity oracle, not intelligible recorded speech.
+
+Each `airspy_rate` line reports source/component peak, recovered and bad frames,
+audio duration, source-copy time, Inbox/conversion time (p99 and maximum),
+channelizer time and decoder time. Generation and setup are outside the timers;
+work percentages describe this fixture on the current host, not production CPU
+use or a live callback deadline. The arithmetic runs drain after every block;
+they cannot establish live queue latency, USB reliability or a hardware defect.
+
+The separate queue test deterministically pauses consumption while two seconds
+of 65,536- or 131,072-real-sample blocks arrive. It checks the actual Sink's
+loss carry-forward and demonstrates how a fixed 256-block queue holds less air
+at the higher rate. Neither block size is claimed to be a measured production
+callback size. The callback test checks real/complex loss units without loading
+libairspy. These tests exercise different failure mechanisms; queue saturation
+in this fixture does not establish the cause of a reported RF failure.
+
+The paced test pre-generates four synthetic transmissions per channel, then
+uses separate producer/consumer threads at the nominal callback cadence. It
+reports callback scheduling lateness and source-queue wait (p99 and maximum),
+measured before conversion, and requires zero source-queue losses and all 144
+known voice frames on each of five channels. It does not emulate USB or the
+library's internal queue, application locks, grant/pre-roll work, clock fitting,
+gap filling, encoders or the production scheduler.
+
+The adjacent-tone run is exploratory: it prints the same frame/timing counts
+with a 36.5 dB stronger tone 10 or 12.5 kHz from a weak desired signal. Both
+signals remain within the synthetic ADC's rails. Its completion is not a claim
+that voice stayed clean, and the synthetic interference is not evidence that
+such a signal was present on a real receiver.

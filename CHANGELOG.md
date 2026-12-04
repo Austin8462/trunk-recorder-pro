@@ -5,6 +5,8 @@ under `## [<version>]` when the tag `v<version>` is pushed).
 
 ## [Unreleased]
 
+- Development: synthetic Airspy two-rate conversion/voice measurements, callback-loss unit checks and a deterministic source-queue stall fixture. No radio behavior changes.
+
 ## [0.5.0] — 2026-11-23
 
 **Before you update:** the recordings folder (`recording.captureDir`) must be a full path, such as `/data/recordings` or

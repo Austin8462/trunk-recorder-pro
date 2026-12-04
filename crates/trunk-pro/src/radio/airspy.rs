@@ -709,6 +709,35 @@ fn stream_once(cfg: &AirspyConfig, sink: &mut Sink, stop: &Arc<AtomicBool>, ctl:
 mod tests {
     use super::*;
 
+    /// libairspy reports losses in the callback's sample type: real ADC
+    /// samples become half as many IQ samples, complex ones already are IQ.
+    /// Calling our callback directly needs neither a library nor hardware.
+    #[test]
+    fn callback_losses_use_iq_units() {
+        use crate::sdr::{Block, SourceMsg};
+        for rate in [2.5e6, 10e6] {
+            for real in [false, true] {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let mut sink = Sink::new(0, tx, rate, true);
+                let ctx = Ctx { sink: Mutex::new(&mut sink), stop: Arc::new(AtomicBool::new(false)), closed: AtomicBool::new(false), running_total: false, dropped: AtomicU64::new(0) };
+                let mut adc = [16i16; 64];
+                let mut iq = [Complex32::new(0.1, -0.1); 32];
+                let mut transfer = Transfer {
+                    device: std::ptr::null_mut(), ctx: &ctx as *const Ctx as *mut c_void,
+                    samples: if real { adc.as_mut_ptr().cast() } else { iq.as_mut_ptr().cast() },
+                    sample_count: if real { 64 } else { 32 },
+                    dropped_samples: if real { 14 } else { 7 },
+                    sample_type: if real { SAMPLE_INT16_REAL } else { SAMPLE_FLOAT32_IQ },
+                };
+                assert_eq!(on_samples(&mut transfer), 0);
+                let SourceMsg::Samples { block, dropped, .. } = rx.try_recv().unwrap() else { panic!("samples") };
+                assert_eq!(block.len(), 32);
+                assert_eq!(dropped, 7);
+                assert_eq!(matches!(block, Block::Real16(_)), real);
+            }
+        }
+    }
+
     #[test]
     fn model_from_firmware_or_rates() {
         assert_eq!(model_of("AirSpy NOS v1.0.0-rc10-6-g4008185 2020-05-08", &[10_000_000, 2_500_000]), "R2");

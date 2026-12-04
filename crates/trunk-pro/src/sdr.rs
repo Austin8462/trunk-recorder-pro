@@ -730,3 +730,6 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(SourceMsg::Tuned { .. })), "a gain it doesn't take: nothing said of it");
     }
 }
+
+#[cfg(test)]
+mod airspy_rate;
