@@ -2,7 +2,7 @@
 //! create_call_json) so existing tooling reads it, and TR's file base name.
 
 
-pub use trunk_recorder_plugin::{CallRecord, ErrorInterval, FreqEntry, SiteRef, SrcEntry, SystemKind, ToneEntry, TonePattern};
+pub use trunk_recorder_plugin::{CallCopy, CallRecord, ErrorInterval, FreqEntry, SrcEntry, SystemKind, ToneEntry, TonePattern};
 
 use super::calls::{Call, NotSaved};
 use crate::dsp::inband::signal::{matching, Signal};
@@ -23,8 +23,6 @@ pub struct ConcludeInfo<'a> {
     /// Its site's name and id (empty, 0: a conventional system's call, which has none).
     pub site: &'a str,
     pub site_id: super::SiteId,
-    /// Every site it was recorded on, `site` first ([`CallRecord::sites`]).
-    pub sites: &'a [(super::SiteId, String)],
     /// Wall-clock epoch ms at sample-clock time 0.
     pub epoch_ms_at_zero: f64,
     pub audio_seconds: f64,
@@ -149,16 +147,30 @@ impl Transmissions {
     /// When its audio was appended, each stretch with no gap over
     /// [`TRANSMISSION_GAP_S`]: (start, end), s, in order.
     pub fn stretches(&self) -> Vec<(f64, f64)> {
+        self.stretches_where(|_| true)
+    }
+
+    /// [`Transmissions::stretches`] of only the audio in `ranges` (sample
+    /// ranges, as [`Transmissions::kept`] gives them): when what the saved
+    /// call will have was heard.
+    pub fn stretches_in(&self, ranges: &[std::ops::Range<usize>]) -> Vec<(f64, f64)> {
+        self.stretches_where(|at| ranges.iter().any(|r| r.contains(&at)))
+    }
+
+    /// The stretches of the pieces appended at a sample index `keep` takes.
+    fn stretches_where(&self, keep: impl Fn(usize) -> bool) -> Vec<(f64, f64)> {
         let mut out: Vec<(f64, f64)> = Vec::new();
-        for &(t, _) in &self.marks {
+        for &(t, _) in self.marks.iter().filter(|&&(_, at)| keep(at)) {
             match out.last_mut() {
                 Some(r) if t - r.1 <= TRANSMISSION_GAP_S => r.1 = t,
                 _ => out.push((t, t)),
             }
         }
-        // (The last piece's time: appended at an index already marked, it's no mark of its own.)
-        if let (Some(r), Some(l)) = (out.last_mut(), self.last_s) {
-            r.1 = r.1.max(l);
+        // (The last piece's time, when it's taken: appended at an index already marked, it's no mark of its own.)
+        if let (Some(&(_, at)), Some(r), Some(l)) = (self.marks.last(), out.last_mut(), self.last_s) {
+            if keep(at) {
+                r.1 = r.1.max(l);
+            }
         }
         out
     }
@@ -284,7 +296,8 @@ pub fn call_record(call: &Call, info: &ConcludeInfo) -> (CallRecord, String) {
         system_id: info.system_id.0,
         site: info.site.to_string(),
         site_id: info.site_id.0,
-        sites: info.sites.iter().map(|(id, name)| SiteRef { id: id.0, name: name.clone() }).collect(),
+        // (Told once each copy is judged: the engine's save_copies.)
+        copies: Vec::new(),
         // Only when patched with another, as Trunk Recorder writes it.
         patched_talkgroups: if super::patches::patched(call.patched_talkgroups.len()) { call.patched_talkgroups.clone() } else { Vec::new() },
         freq_list: vec![FreqEntry {
@@ -471,7 +484,6 @@ mod tests {
             system_id: Default::default(),
             site: "",
             site_id: Default::default(),
-            sites: &[],
             epoch_ms_at_zero: 0.0,
             audio_seconds: 1.0,
             errors: &errors,
@@ -578,8 +590,6 @@ pub struct SaveContext<'a> {
     /// The site's name and id (empty, 0: conventional).
     pub site: &'a str,
     pub site_id: super::SiteId,
-    /// Every site it was recorded on, `site` first ([`ConcludeInfo::sites`]).
-    pub sites: &'a [(super::SiteId, String)],
     /// Wall clock (Unix ms) at the engine's time 0.
     pub epoch_ms_at_zero: f64,
     /// Its radios' talker aliases, and its unit names file.
@@ -637,7 +647,6 @@ pub fn save_call(h: Held, cx: &SaveContext) -> Result<Concluded, Unsaved> {
                 system_id: cx.system_id,
                 site: cx.site,
                 site_id: cx.site_id,
-                sites: cx.sites,
                 epoch_ms_at_zero: cx.epoch_ms_at_zero,
                 audio_seconds,
                 errors: &frames.errors,

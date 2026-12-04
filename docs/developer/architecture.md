@@ -67,7 +67,7 @@ runs in a desktop process and in a Web Worker and gives bit-identical calls on t
 | `source-N` | one per source | Runs the radio (`sdr::run_with` over a `Radio`, or `runtime::run_file`) and sends `SourceMsg` blocks into its own queue. An Airspy's USB transfers are read on the driver's `airspy-reader` thread and taken here (an RFOne's the same way). |
 | `dsp-N` | one per source | The source's decoding thread (`runtime::feed_source`, a `Feeder`): pushes each block into the engine, which decodes it under the source's own lock and then follows it under the engine's. **The DSP runs here**, each source on a core of its own. |
 | `engine` | one | Owns the `Session`. Waits on its one `EngineCmd` channel (20 ms timeout), then `poll` → `deliver`; saves band plans, aliases, AutoTune scores and the radio registry from time to time. |
-| `finish-N` | 1–3 | The finish pool: writes every file of a call's plan (.json, .wav, .m4a, frames), sends `concluded`, hands calls to the plugin host and the Archive. |
+| `finish-N` | 1–3 | The finish pool: writes every file of a call's plan (.json, .wav, .m4a, frames), sends `concluded`, hands calls to the plugin host and the Archive. Each has its own queue, and a talkgroup's calls always go to the same one, so they're finished in the order they were saved. |
 | `plugin-<id>` + writer + stderr reader | per plugin process | Supervises one plugin child process, feeds its stdin, reads its stdout/stderr. `plugin-hold` keeps what plugin delays hold back. |
 | tokio runtime | pool | The axum web server; one task per WebSocket client, one listener per interface. |
 | `monitor`, `net-probe`, `spotlight`, `reach` | one each | Samples the computer and plugins every 2 s; TCP connectivity checks every 15 s; the Spotlight check of the recordings folder; once a minute, Tailscale and cloudflared asked what leads to the built-in interface ([`reach`](../../crates/trunk-pro/src/reach.rs)). |
@@ -179,7 +179,7 @@ Stages in order. Thread in brackets.
    go on to the engine thread as `EngineCmd::Source`.
 3. **`Feeder::push` / `push_iq`** [`dsp-N`]. Records drops (`Feeder::gap` feeds them to
    `Engine::push_gap` as faint noise), feeds the wall-clock fit (`ClockFit`) and the sample meter,
-   then calls `Engine::push_u8` / `push_iq`. `Feeder::idle` fills in a source quiet for over 1 s.
+   then calls `Engine::push_u8` / `push_iq`. `Feeder::idle` fills in a source quiet for over 1 s (a stream's: 5 s; `Delivery`).
    Each block carries how many blocks its queue held as it went in (`queued`, counted by the
    `Sink` and counted out by its `Slot` once taken). Before each block, `feed_source` tells the
    feeder that and how long since the driver handed the block over (`Feeder::took`), the queue's
@@ -231,7 +231,7 @@ Stages in order. Thread in brackets.
    - `Message` → `publish` (the one way onto the hub: a tokio broadcast channel of 4096, sorted by
      who may hear it) → each WebSocket task; `Topic`, `Audio` → the hub too.
    - `Audio`, `Plugin` → `PluginHost` (per-plugin queues).
-   - `File` → the finish queue (1024), waiting up to 5 s when it's full.
+   - `File` → its talkgroup's finish thread (1,024 calls waiting between them), waiting up to 5 s when they're full.
    - `Log` → logging; `Rollup` → stats store.
 10. **Finish** [`finish-N`]. `plugins::plan` decides once which of the call's files are written
    and kept (its system's file rules and what the plugins take). The finisher writes them (to the
@@ -341,8 +341,19 @@ the FEC (SmartNet's receiver outputs bits instead).
 
 `p25::diversity::Bank` runs **several receivers on the same head** and takes the best of each
 frame:
-- CQPSK (π/4-DQPSK), CQPSK with a CMA equaliser (9 taps, μ 0.02), and C4FM, as the system's
-  `modulation` allows (`fsk4` → C4FM only, `qpsk` → the two CQPSK receivers, `auto` → all three).
+- CQPSK (π/4-DQPSK), CQPSK with a CMA equaliser (9 taps, μ 0.02), CQPSK following only a steady
+  carrier angle, and C4FM, as the system's `modulation` allows (`fsk4` → C4FM only, `qpsk` → the
+  three CQPSK receivers, `auto` → all four). The plain CQPSK receiver follows the 4th-power angle
+  across its quarter's edge whenever frames sync, which a weak simulcast whose estimate sits on
+  the edge needs (#228); a weak angle that only flickers across it can leave the quarter wrong
+  (#342). Nothing measured tells the two apart, so both run and the bank keeps what decodes.
+  (Phase 2: the plain and equalised receivers only.)
+- `auto`: both kinds run until one clearly needs fewer NID corrections (`Detect`), then only that
+  one. A voice channel takes its control channel's kind once that's detected (`Bank::settle`, from
+  `VoiceParams::p25_kind`): a site's control and voice channels are modulated alike, and most calls
+  end before a detection of their own would. Detecting, the steady CQPSK receiver starts only once
+  CQPSK leads (fewer NID corrections so far): never on C4FM, early on simulcast, whose detection
+  can take tens of seconds when weak.
 - Each receiver has its own framer. Frames that start within 36 symbols of each other form a
   group; a group is released once every receiver has passed it by 0.35 s.
 - Selection: `best_frame` (fewest NID corrections), `best_tsbks` (per block, the first
@@ -676,6 +687,20 @@ channel, its source, head, clock and AutoTune state) or `Watching(Vec<Carrier>)`
       keeps its own and copies a change to every source's `SourceRx`).
    8. **`CallManager::handle(msgs, SysHost)`**.
 
+   Then the site's air time (`SiteStatus::air_s`, `Trunk::count_air`; the series `cc/onAirMs`)
+   moves on: every second for a control channel that sends all the time
+   (`ControlChannel::quiet_s` 0, the default); for one that falls silent between calls (a
+   Capacity Plus or XPT rest channel and a DMR site not known yet, for ever; LTR, 30 s), only up
+   to `AIR_HOLD_S` (1 s) past the last block heard, good or lost. Every decode rate is `good`
+   over it: the log's check (`log.controlWarnRatePerS`) and status summary, and the `underUsual`
+   problem and the usual it compares with (`problems::Usual`: the same local quarter hour on
+   earlier days, up to a week, started from the dashboard's `History` once it's read, via
+   `stats::Shared::history`; none in the browser build; judged once on the air `problems::RATE_AIR_MIN_S`,
+   5 s), so a quiet site isn't decoding badly. `Trunk::locked` (the `cc/locked` gauge,
+   `controlLost`) also holds such a site locked while it's quiet, under its `quiet_s`, once it has
+   decoded. DMR's `good` and `bad` are every slot's blocks on every carrier, an embedded link
+   control counted as one either way.
+
 ### 5.2 Per protocol
 
 | Protocol | Carriers | Receive and decode | Site lock fields |
@@ -953,9 +978,13 @@ if its clean voice is at least 90 % of the best, otherwise the most clean voice,
 errors, then earliest start. Each is saved unless one saved holds it, of this call or another saved lately (`Recent`: a site whose
 calls begin out of step can have a copy grouped with the wrong call) (`Kept::holds`: another site, the
 same talkgroup, its audio's whole `Span` give or take 0.5 s (`Held::heard`: first to last audio, not how
-long its control channel went on mentioning the channel), the same talkers in it where known
+long its control channel went on mentioning the channel; the audio it will be saved with, so not a transmission
+shorter than `minTransmissionS` that `Held::trim` leaves out), the same talkers in it where known
 (`Held::talkers`: those with half a second of its audio, not the next talker's grant nor a key-up), at
-least as much clean voice give or take 90 %); those become `Duplicate` events. A new copy joins the call
+least as much clean voice give or take 90 %); those become `Duplicate` events. Calls released together are
+weighed best first but written, and told to plugins, in the order they began (`Core::oldest_first`); and a call
+waits while one of its talkgroup begun before it is still going or waiting (one that ran on to its timeout, say),
+so a talkgroup's calls are released in that order too. A new copy joins the call
 begun nearest it. Every copy saved gets the same `transmission_id`, from the first copy's start
 (`SaveContext::first_s`) and the best copy's first talker (`SaveContext::first_talker`).
 
@@ -1030,7 +1059,7 @@ begun nearest it. Every copy saved gets the same `transmission_id`, from the fir
 |---|---|
 | A source's decoding (CPU can't keep up) | Its queue fills → its radio's sink drops blocks and counts them → `dropped` in status, gap filled, calls carry on with a hole; the busiest source's load is shown on the dashboard. Other sources decode on their own cores. |
 | One browser | Its WebSocket task falls behind the 4,096-message ring and skips messages. Recording and other browsers are unaffected. |
-| Disk / finish threads | Finish queue fills (1,024 calls) → the engine thread waits up to 5 s for a place, then writes the call itself (its whole plan, .m4a included). Its messages and plugin events wait meanwhile; decoding doesn't. |
+| Disk / finish threads | 1,024 calls wait for the finish threads → the engine thread waits up to 5 s for a place, then writes the call itself (its whole plan, .m4a included), unless calls of its talkgroup are waiting: it's queued after them all the same, so it isn't stored or sent before them (`FinishWaiting::admit`). Its messages and plugin events wait meanwhile; decoding doesn't. |
 | One plugin | Its 1,024-line queue fills → its events are dropped and counted. The engine and other plugins are unaffected. A call it never answered for counts as failed after 1 h. |
 | M4A encoder | Slows its finisher (1–3 run at once), as a slow disk does. An encode that fails leaves the call's WAV instead. |
 | A radio stalls | No data for 1 s → silence filled in by its feeder (`Feeder::idle`) so calls on that source time out; the driver reopens after 2–3 s. |
@@ -1740,9 +1769,13 @@ the radio's crystal error against the computer's clock.
    for folder names.
 10. **Gaps** (`Feeder::gap`, `Feeder::idle`; `fill_quiet` in the browser): samples a driver reports
     dropped (up to 10 s, `MAX_GAP_S`), and silence for a running source quiet for over 1 s
-    (`QUIET_MS`), are fed as faint noise and counted as samples, so sample time keeps pace with the
-    air. Calls on a dead source still time out. Conventional channels don't learn their noise floor
-    from it or open on it.
+    (`QUIET_MS`), are fed as faint noise (a stream's audio as silence) and counted as samples, so
+    sample time keeps pace with the air. Calls on a dead source still time out. Conventional channels don't learn their noise floor
+    from it or open on it. A source's `Delivery` says how its samples come: a radio's steadily
+    (`Steady`), a stream's in bursts, as its server sends them (`Bursty`: a 16 kb/s feed sends 0.7 s
+    of audio at a time, up to 1.6 s apart). A bursty source is filled in after 5 s of quiet, not 1,
+    its delivered rate is measured over 30 s, not 5 (in the same 5 s windows, its decoding's time
+    read over each), and its clock is fitted loosely, a step not counted as samples lost.
 
 A capture played as fast as it can be is not live: `ClockFit` ignores it and it keeps pure sample
 time.
@@ -1853,8 +1886,11 @@ asks.
   frequencies and affiliations, with a week of hourly activity.
 - **`Monitor`**: notable events (talkgroup or unit first seen, talkgroup active, call volume,
   control channel lost / regained (`MonitorEvent::ControlLost { system, site, … }`: the system's
-  short name and the site's own name), source drops, clipping, disk and spool space). The last 200
-  are sent when a connection is greeted (`monitorEvent` for each).
+  short name and the site's own name), source drops, clipping, disk and spool space). A
+  trouble's start and end are one episode (`MonitorEvent::episode`): back within `REOPEN_S` the same
+  way, it goes on, counted, so one coming and going all day is one start and one end in the feed.
+  The last 1000 (and 500 of what's heard — new talkgroups and radios, signals — kept apart) are sent when a connection is
+  greeted (`monitorEvent` for each).
 - **`NameBook`**: each system's talkgroups (as `engine_config` makes them) and talker aliases,
   by short name; the session keeps it current, the desktop app fills it at start, on config
   changes and talkgroup edits. Both builds answer `radioQuery` through it.
@@ -2101,6 +2137,8 @@ greeting. Secrets are 32 random bytes (`trp_` + hex), stored as SHA-256; `create
 | Threads, lifecycle, deliver, finish | `trunk-pro/src/runtime.rs` |
 | SDR drivers | `trunk-pro/src/sdr.rs` (`Radio`, `run_with`), `trunk-pro/src/radio/` |
 | Web server | `trunk-pro/src/server.rs` |
+| Announcing it on the local network (mDNS / Bonjour, `_trunk-pro._tcp`) | `trunk-pro/src/advertise.rs`, on the one daemon in `trunk-pro/src/mdns.rs` |
+| SoapyRemote servers found on the local network (`_soapy._tcp`) | `trunk-pro/src/radio/soapyremote.rs` |
 | What's kept between runs, the call store | `trunk-pro/src/kept.rs`, `db/`, `statstore.rs` |
 | Data folder | `trunk-pro/src/paths.rs` |
 | Log format | `trunk-app/src/log.rs`, `trunk-pro/src/logging.rs` |

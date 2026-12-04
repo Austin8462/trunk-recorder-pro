@@ -21,14 +21,16 @@ export type SampleFormat = "cu8" | "cs16" | "cf32";
  */
 export type Source = (
   /**
-   * An RTL-SDR: on USB (`serial` "" = the first free one), or on another machine through its `rtl_tcp` server
+   * An RTL-SDR: on USB (`serial` "" = the first free one; or `deviceIndex`, its place among the dongles plugged in,
+   * counted from 0, for one with no serial or another's: replugging, a restart or another hub can move it), or on
+   * another machine through its `rtl_tcp` server
    * (`address`: `host` or `host:port`, 1234 if left off; nothing to install, and it answers nothing, so what the
    * source says it's set to is what it asked for). `agc`: the tuner's AGC instead of `gainDb`. `biasTee`: power for
    * an LNA on the antenna cable (an RTL-SDR Blog V3 / V4). `bufLen` and `buffers` are USB's: bytes per transfer
    * (Trunk Recorder's buflen), a multiple of 512, 0 = the driver's 16384 bytes; transfers in flight, 0 = the
    * driver's 128 (about 2 MiB). Desktop app only.
    */
-  | { type: "rtlsdr"; serial: string; address?: string; gainDb: number; agc: boolean; biasTee: boolean; bufLen?: number; buffers?: number }
+  | { type: "rtlsdr"; serial: string; deviceIndex?: number; address?: string; gainDb: number; agc: boolean; biasTee: boolean; bufLen?: number; buffers?: number }
   /**
    * USRP through UHD (desktop app, UHD installed). `args` "" = first found; `agc` the device's AGC (B200/B210).
    * `wireFormat`: samples on the wire, "sc16", "sc12" (B2xx), "sc8"; "" or absent = sc16, or sc12 for a B2xx on USB 2.0 above 8 MSPS.
@@ -150,11 +152,26 @@ export interface SoapyModule {
   drivers: string[];
   error: string;
 }
-/** SoapySDR and its modules; `modules` null = this SoapySDR (0.7) can't list them. */
+/** A SoapyRemote server found on the local network (it announces `_soapy._tcp`). */
+export interface SoapyServer {
+  /** Its host name ("radiopi.local"). */
+  host: string;
+  /** Where it's reached, `host:port`. */
+  server: string;
+  /** The radios it offers, as asked when it was found (absent: not asked, a source uses it). */
+  radios?: number;
+  /** Why they couldn't be listed (SoapyRemote's client module missing here, among others). */
+  error?: string;
+}
+/**
+ * SoapySDR and its modules; `modules` null = this SoapySDR (0.7) can't list them. `devices`: null until
+ * searched, unless the SoapyRemote `servers` found on the network offer radios.
+ */
 export interface SoapyState extends DriverState {
   modules?: SoapyModule[] | null;
   searchPaths?: string[];
   devices: (FoundRadio & { args: string; driver: string })[] | null;
+  servers?: SoapyServer[];
 }
 export interface Radios {
   usrp: DriverState;
@@ -646,6 +663,10 @@ export interface Config {
     tls?: TlsSetup;
     /** The name this computer is reached by over HTTPS (its certificate's): the URLs the recorder logs and opens, and where passkeys work besides localhost (absent: none). With a port ("radio.example.com:8443"): the dashboard's, where a proxy in front serves it. */
     hostname?: string;
+    /** Announce the built-in interface on the local network (mDNS / Bonjour, `_trunk-pro._tcp`) while it listens on more than this computer (absent: true). Applies at once. Not in a listen-only connection's config. */
+    advertise?: boolean;
+    /** What apps on the local network list this recorder as (absent: this computer's name). Two recorders on one computer with one name: the second is "<name> (2)". */
+    name?: string;
   };
   /** The plugins, by id (desktop app). Their settings for each system are in the system. */
   plugins?: Record<string, PluginSetup>;
@@ -1265,8 +1286,8 @@ export interface CallRecord {
   /** Its system's and its site's ids (the same across renames and runs). */
   system_id?: number;
   site_id?: number;
-  /** Every site it was recorded on, `site` first. */
-  sites?: { id: number; name: string }[];
+  /** Every copy of it, the best first: each site that recorded it (a conventional call: its one), how well, and what became of it. */
+  copies?: CallCopy[];
   talkgroup: number;
   /** Conventional P25 / DMR / NXDN: the talkgroup the air named (`talkgroup` is what the call is filed under, which a channel row may set to another number). */
   talkgroup_ota?: number;
@@ -1360,6 +1381,33 @@ export type NotSavedWhy = "silent" | "short" | "encrypted" | "writeFailed" | "no
 /** How a call ended (`end_reason`): the recorder's `CallEnd`. */
 export type CallEndWhy = "terminator" | "squelch" | "nextTransmission" | "timeout" | "tooLong" | "reassigned" | "released" | "stopped";
 
+/** What became of a copy of a call (`copies[].fate`): the recorder's `CopyFate`. The best copy's says why it was the best. */
+export type CopyFateKey = "only" | "preferred" | "mostAudio" | "fewestErrors" | "earliest" | "ownAudio" | "duplicate";
+
+/** One copy of a call (`copies[]`): a site's recording of it, how well it came in, and what became of it (the SDK's `CallCopy`). */
+export interface CallCopy {
+  /** Its site (absent: a conventional channel's). */
+  site_id?: number;
+  site?: string;
+  /** The radio it was recorded on (`status.sources[].index`). */
+  source: number;
+  fate?: CopyFateKey;
+  /** Kept, then not saved (too short, say): its call is told by another copy. */
+  not_saved?: NotSavedWhy;
+  /** Its site is the one preferred for the call. */
+  preferred?: boolean;
+  /** Ms of audio, and of it decoded cleanly (copies are ranked by this). */
+  audio_ms: number;
+  clean_ms: number;
+  /** Voice frames, those too damaged to play, and bit errors corrected (0: analog). */
+  frames: number;
+  bad_frames: number;
+  error_count: number;
+  /** dB while heard (null: not measured). */
+  signal: number | null;
+  snr: number | null;
+}
+
 /**
  * A call lost (`callDropped`, `history.dropped`): recorded and then not kept
  * (`stage` `notSaved`, `why` a {@link NotSavedWhy}), or followed and never
@@ -1401,6 +1449,7 @@ export interface CallFates {
   notRecorded: { key: NotRecordedWhy; label: string }[];
   notSaved: { key: NotSavedWhy; label: string }[];
   callEnd: { key: CallEndWhy; label: string }[];
+  copy: { key: CopyFateKey; label: string }[];
 }
 
 /** A recorded call: `path` (no extension) under the capture folder. */
@@ -2103,7 +2152,7 @@ export type ProblemWhat =
   | { kind: "controlLost" }
   /** Control messages lost, %. */
   | { kind: "controlPoor"; lostPct: number }
-  /** Messages a second decoded, against its usual (this run's last day). */
+  /** Messages a second decoded, against its usual (the same quarter hour on earlier days, from the dashboard's history). */
   | { kind: "underUsual"; rate: number; usual: number }
   /** A system that lost calls in the last 5 minutes for want of a free recorder. */
   | { kind: "noRecorder" }
@@ -2168,6 +2217,11 @@ export interface MonitorEventBody {
   /** Unix seconds. */
   t: number;
   level: "info" | "ok" | "warn" | "bad";
+  /** A trouble's start or end (control lost and regained, a plugin's warning and ok…): its episode's id, when it first started, Unix s, and how many times it started (more than once). A start replaces its episode's events; an end (`ends`), its end. */
+  episode?: number;
+  sinceS?: number;
+  times?: number;
+  ends?: boolean;
   kind:
     | "tgFirstSeen"
     | "unitFirstSeen"
@@ -2293,6 +2347,8 @@ export interface Reach {
   /** This run's address is `--bind`'s, on the command line. */
   flag: boolean;
   routes: Route[];
+  /** The name apps on the local network list it by, while it's announced there (server.advertise; absent: it isn't). */
+  advertised?: string;
 }
 
 /** Process-local application discovery. A version match does not establish package provenance.

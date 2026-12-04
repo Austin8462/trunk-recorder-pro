@@ -430,6 +430,7 @@ And what's wrong now (`problems`), as the recorder judges it.
 | `protocol` | Its system's `kind`: `p25`, `smartnet`, `dmr`, `nxdn`, `edacs`, `ltr` or `tetra` |
 | `control_channel_hz` | The control channel being decoded; `null` while it searches |
 | `source` | The radio it's heard on (`SourceScope::index`) |
+| `voice_sources` | The radios its calls' copies have been recorded on since recording started (`SourceScope::index`; each call's `copies[].source`): a site whose voice channels are beyond its control channel's radio is heard on these too. Left out until its first recorded call ends |
 | `symbol_rate` | The control channel's symbol rate, baud, when it counts the air its blocks account for (`cc/airSym`) |
 | `identity` | What the site's control channel says it is, each field once it has: P25 `nac`, `wacn`, `sysId`, `rfss`, `site`; SmartNet `sysId` and `site` (when OBT sends it); DMR `colorCode`, Tier III also `network` and `site`; NXDN `ran`, Type-C also `sysId` and `site` |
 | `decode_rate` | Control channel messages decoded per second. A healthy P25 control channel gives about 40 |
@@ -492,7 +493,8 @@ its sites' and channels'.
 | Key | What |
 |---|---|
 | `<site>/cc/{good,bad,airSym,syncLossSym}` | Control channel blocks decoded and lost; the symbols of air the good ones account for, and of time without frame sync (P25; `SiteScope::symbol_rate`) |
-| `<site>/cc/{locked,snr,phaseErr,signal,noise}` | Gauges: decoding (1/0), its level over the floor beside it, its symbols' phase error |
+| `<site>/cc/onAirMs` | Milliseconds the control channel was on the air: all of them for one that always sends; for a Capacity Plus or XPT rest channel or an LTR repeater, those it sent blocks in (and a second after). `good` over it is the rate a second on the air |
+| `<site>/cc/{locked,snr,phaseErr,signal,noise}` | Gauges: decoding (1/0; a Capacity Plus, XPT or LTR site that has decoded is 1 while it's quiet), its level over the floor beside it, its symbols' phase error |
 | `<site>/calls/{started,recorded}`, `<site>/calls/why/<reason>` | Each copy of a call, when it ends, by what finally became of it: `ignored`, `unknownTg`, `encrypted`, `noSource`, `noRecorder`, `noFrequency`, `noDecoder` |
 | `<site>/notSaved`, `<site>/notSaved/why/<why>` | Calls recorded there and not kept, by why: `silent`, `short`, `encrypted`, `writeFailed`, `noData`, `noise`. Counted once, where the call was heard: a system's is their sum |
 | `<site>/voice/<imbe\|ambe\|acelp>/{frames,bad,errors}` | The vocoder frames of every copy recorded (saved or not), by codec |

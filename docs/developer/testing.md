@@ -47,7 +47,8 @@ RTLSDR_SERIAL=<serial> cargo test -p rtlsdr-nusb --test hardware -- --ignored --
 Application release discovery has deterministic offline fixtures in `release_check.rs`:
 strict SemVer and eligibility, complete/failed pagination, malformed metadata and bounds,
 rate-limit timing, monotonic freshness, stale retention/recovery, simultaneous requests and
-CLI output. Catalogue fixtures additionally cover source attribution, duplicate IDs,
+CLI output. The CLI parser regression keeps both `--json` and upstream `--patterns`
+from consuming the following positional argument. Catalogue fixtures additionally cover source attribution, duplicate IDs,
 equal-precedence counts, missing running tags, date-independent version order, snapshot/cursor
 replacement, cache-only concurrent readers, Unicode/JSON escaping budgets and explicit empty
 replacement. Protocol/role fixtures cover cached listen reads versus control refresh/config.
