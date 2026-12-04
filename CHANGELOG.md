@@ -6,6 +6,134 @@ under `## [<version>]` when the tag `v<version>` is pushed).
 ## [Unreleased]
 
 - **Application release checks:** CLI `trunk-pro update check [--json]` and dashboard share strict stable SemVer discovery across paginated GitHub releases. Platform shows check times, freshness, errors and a manual refresh; stale update badges retain their known release. Automatic checking can be off while checking once explicitly. Requests coalesce and honor rate-limit cooldowns. No application installation is performed.
+- **A copy cut short by the next transmission is found to be a duplicate again** (#231). A site's copy was weighed
+  against the saved one with every scrap of audio it heard, including the next talker's first frames as it ended on
+  the next transmission, which `minTransmissionS` then left out of its call. Its saved audio was all inside the saved
+  copy's, yet the scrap made it look like a transmission the other had missed, and both were saved. A copy is now
+  weighed by the audio it's saved with. On a 13-site ARMER system on 0.6.2: 3 duplicate pairs in 14,000 calls, 2
+  of them this.
+- **Calls saved together go out in the order they were said.** A busy talkgroup's calls, held while another
+  site's copies went on, were saved and sent to plugins best copy first, so Broadcastify Calls, which plays calls as
+  they come, played a page's answer before the page: five calls on a dispatch talkgroup came out 1st, 5th, 4th,
+  3rd, 2nd. They're still weighed best first, but now saved oldest first. The finish threads then kept them in that
+  order only by chance (a short call was stored and sent while a longer one before it was still encoding), so now a
+  talkgroup's calls are all finished by the same thread, and a call that ends before one begun ahead of it on its
+  talkgroup (one that missed its terminator and ran on to its timeout) waits for it. On the same system about 1 call in 100 had been saved before
+  an earlier call on its site and talkgroup.
+- **SoapyRemote radios found on the network.** SoapyRemote servers announce themselves (`_soapy._tcp`); the
+  recorder finds them as they appear and lists their radios in a SoapySDR source's **Device** list without a
+  search, with the arguments that open them (the server, its driver and serial, over TCP). A **SoapyRemote**
+  row shows each server and how many radios it offers, or why they can't be listed. **Find** now keeps the
+  server in a remote radio's arguments too (it was left out).
+- **Found on the local network.** While the built-in interface listens on more than this computer
+  (`server.bind`), the recorder announces it over mDNS / Bonjour as a `_trunk-pro._tcp` service, so apps on the
+  same network list it without an address typed in: by `server.name`, else the computer's name, and two
+  recorders on one computer with one name as *name (2)*. Its TXT record says its install id, version, API
+  version, whether it's HTTPS and the `server.hostname` a certificate is for. Setup → Access → Direct
+  connections turns it off and names it. Not in a container.
+- **P25 simulcast control channels and calls no longer lose frames to a weak carrier angle** (#342). Since 0.5.2
+  (#251) the CQPSK receiver follows its carrier estimate across the quarter-turn edge whenever frames sync, which
+  weak simulcast like #228's needs; but where the estimate only flickers across that edge from noise, it could end a
+  quarter turn out until the transmission was over (a simulcast control channel in the regression corpus lost 45
+  messages in 1.4 s, and calls lost frames). Phase 1 now runs a third CQPSK receiver, beside the plain and equalised
+  ones, that follows only a steady angle, and keeps whichever decodes. While the modulation is being detected it
+  starts only once CQPSK leads, and it shares the others' matched filter: nothing on a C4FM channel, about 7 % more
+  CPU on a CQPSK one.
+
+- **P25 voice channels take their control channel's modulation.** With `modulation: auto`, each voice channel
+  detected for itself, running both kinds of receiver for its first ~7 s, longer than most calls. Now it runs only
+  the kind its site's control channel was found to be, from the start of the call (a site's control and voice
+  channels are modulated alike): on a C4FM site, the two CQPSK receivers no longer run on every call. Replaying
+  the regression corpus took 38 % less CPU on a busy P25 site and 12 % on a multi-site one. Conventional channels
+  still detect for themselves.
+
+- **Short tones from the audio: low ones kept, speech left out; tones under 2 % apart are one.** A tone's first and
+  last 20 ms readings, their window half on it, are left out of its frequency's steadiness as they were of its
+  level's: on a tone near 340 Hz they are off by up to 1 %, and a 643 Hz page's A tone, steady to 0.1 %, was lost
+  to its first. A tone under 0.3 s with a voice's pitch at ½, ⅓ or ¼ its frequency (within 30 dB of it, and a
+  peak over the hiss) is a held harmonic of speech, not a tone: on saved P25 and DMR calls, nearly all of the short
+  tones heard in the audio were. And tones from the audio less than 2 % apart are now one tone (an alert whose
+  reading moved 1.8 % at 1 kHz was two); from tone frames, their 31.25 Hz step still decides.
+- **A stream's pauses aren't gaps.** An internet stream's server sends its audio in bursts: a 16 kb/s scanner
+  feed sends 0.7 s at a time, up to 1.6 s apart. Every pause of over 1 s was filled in with a second of silence
+  (on a capture of one feed, 29 % more audio than came; a call could keep up to half a second of one as a hole),
+  and its delivered rate, measured over 5 s, was off by up to 20 %, so it kept warning *Delivering 0.01 of 0.01
+  MS/s*. Now a stream is filled in after 5 s of quiet and its rate is measured over 30 s. The warning and the RF
+  page's card give a stream's rate in kS/s (*Delivering 7.01 of 8 kS/s*).
+- **An RTL-SDR by its device index** (gofaster, #336/#337). A source can name its dongle by its place among those
+  plugged in (`deviceIndex`, counted from 0, as Trunk Recorder's `rtl=0`, which an import now brings over) instead of
+  its serial. Setup's **Dongle** list shows each dongle's index (*Index 1 ·*) and offers dongles with no serial, or
+  another's, *(by index)* instead of greying them out, still saying the `rtl_eeprom` to run for a serial that stays
+  put. `trunk-pro capture`, `survey` and `rolloff` take `--index N`; `trunk-pro devices` shows each index. A dongle
+  with no serial that the app is recording from is shown as recording, not "in use by another program".
+- **Several RTL-SDR sources on First available.** Each opened the first dongle in USB order, so the second failed
+  ("RTL-SDR device or USB resource is busy"), and one could take a dongle another source names. Now each takes the
+  first dongle no other source names, past those the sources on First available before it take, among those plugged
+  in each time it opens, and one another program has open is passed over for the next. Setup's hint says which each
+  takes (*Source 2 on First available takes Index 1*). The desktop app and the browser version alike.
+- **Listen: signals on calls.** A call that carried one of its system's signals (a page, an alert tone) shows each
+  by name on its row in Listen's calls and on the display. The filter box finds calls by a signal's name or ID, and
+  **Signals only** (there once a system has signals) lists just the calls that carried one (#289).
+- **Listen: find calls by radio.** The filter box over the Listen page's calls finds a call by a radio that talked
+  on it too, by its ID as shown (an MDC1200 radio's in hex) or by its name or talker alias, as well as by talkgroup
+  or what was decoded from it (#180). A radio typed whole (its ID) or by 3 or more letters of its name is looked up
+  in the call store too, as its page on the dashboard asks: its stored calls are listed, and **Load older** goes on
+  through them. A store without the **Radio call history** index says so, and the box finds the listed calls alone.
+- **An Events page.** Every event the recorder keeps, newest first, filtered by Problems, by the page it's
+  about (Radio system, Decode, RF, Plugins, Platform), by system and by words, and saved as CSV. Lately on the
+  Overview opens it, and each Radio system page lists its own system's events. Events are still kept in memory
+  (a restart starts over), but more of them: 1000, and 500 new talkgroups and radios apart, so a new system's
+  thousands of radios can't push out its troubles.
+- **A trouble that comes and goes is one row.** A start and its end (a control channel lost and back, a plugin's
+  warning and ok, a problem and gone…) are one episode on the wire (`episode`, `sinceS`, `ends`, `times`), shown as
+  one row with how long it lasted. One back within 15 minutes the same way goes on, counted: memory pressure or
+  heat at its line all day is one row, ×40, not eighty. An interface keeps one start and one end per episode
+  (docs/api).
+- **Active calls stay put.** On a busy system the Radio system page's Active calls no longer shove the page around:
+  newest first, each call keeping its place while it's on the air (recording ones are no longer sorted first), in
+  a box that grows but doesn't shrink while shown, and scrolls past its cap. Its title counts them; **Recording
+  only** leaves out those not recorded. Lost calls, Out of band and Encryption heard scroll the same way.
+- **Pages with close tones, and long tones that waver, are found.** A Quick Call II page whose A and B are
+  neighbours (140/141: 321.7 → 339.6 Hz, 18 Hz apart) was never a two-tone page: tones heard in the audio had to be
+  25 Hz apart, a Phase 2 tone frame's step. From the audio they now need 2 % (Quick Call II's closest are 2.7 %).
+  And a long tone was dropped when one of its 20 ms readings strayed past 0.6 % of its frequency, as a real
+  encoder's tone now and then does: the longer the tone, the likelier (a page's 3 s B tone, DC Fire's 1010 Hz
+  alerts). A tenth of them may now stray. `toneSteadyDb` is about the level only, and didn't help either.
+- **Why a call's copy was kept, on the dashboard and in the call JSON.** Each call in the Listen list and on a
+  talkgroup's page folds out its reception: % clean, signal, SNR, how it ended, the radio it came in on, and, for a
+  call heard on several sites, a row per site's copy with its clean audio (what copies are ranked by), errors,
+  levels, whether its site is preferred, and what became of it: kept because of **Most clean audio**, **Preferred
+  site**, **Fewest errors** or **Heard first**, kept too for **Audio of its own**, or **Duplicate**. The call JSON's
+  `sites` (ids and names) is replaced by `copies` with the same, per copy (SDK `CallCopy`, `CopyFate` among the
+  fates). The engine judges every copy before any is told, so each saved copy lists them all.
+- **Node health reports list every radio a site is heard on** (blantonl, #335). A site's `radios` had only its
+  control channel's radio, so one whose voice channels reach beyond that radio, on a second SDR, left the second out
+  (Broadcastify's Node Health page showed one of two). A site now says the radios its calls' copies were recorded
+  on since recording started (`SiteScope::voice_sources`, in `status` and `totals`; counted with its other copy
+  figures, the same radio each call's `copies[].source` names), and its report lists them too.
+- **SDK 0.22.0** (`trunk-recorder-plugin`): `CallRecord::copies` (`CallCopy`) replaces `sites` (`SiteRef` is gone):
+  a plugin that read `sites` reads each copy's `site_id` and `site`. `System::targets` already does, so uploaders
+  sending a site's calls to an account of its own need only the bump. `CopyFate` and `Fates::copy`;
+  `SiteScope::voice_sources`. A call from an older recorder reads with no copies.
+- **A quiet Capacity Plus site is no longer taken for a failing one.** A DMR Capacity Plus or Hytera XPT rest
+  channel, a DMR site whose kind isn't known yet, and an LTR repeater send only while there are calls. Their decode
+  rate is now messages per second on the air (the new series `cc/onAirMs`): the log's check against
+  `log.controlWarnRatePerS` and its `Control Channel Decode Rates:` summary, and the `underUsual` problem and the
+  usual it compares with, judge them once they have been on the air 5 s, rather than reading quiet as decoding
+  nothing. And a site that has decoded is no longer "Control channel lost" while it's quiet (an LTR site, still,
+  after 30 s without its idle bursts); only when it keys up and nothing decodes, or never decoded at all. Control
+  channels that always send are judged as before. Plugins' `decode_rate` and the dashboard's rate chart are
+  unchanged: messages per second of the clock.
+- **DMR counts a decoded embedded link control as a good block.** A failed one was already counted lost, so during
+  calls a DMR site's share of blocks lost (the dashboard's, and its "poor control channel" problem) read worse than
+  it was. The messages and calls decoded don't change; a site's lock light now also stays on through a call's
+  link control.
+- **A control channel's usual rate is its usual at this time of day.** The `underUsual` warning compared the last
+  30 s with the average of the last day's quarter hours, busy and quiet alike, so a site that sends more while busy
+  (a Capacity Plus rest channel carrying grants) could read "under its usual" in a quiet spell after activity. It now
+  compares with the same quarter hour on earlier days (up to a week), starting from the dashboard's history: with the call
+  store its last day, earlier runs' included, so a restart keeps it. Without the store (and in the browser build),
+  a quarter hour has no usual until this run has measured it on an earlier day.
 
 - **SDK 0.21.1** (`trunk-recorder-plugin` on crates.io): `Status::problems` with the SDK's `Problem`, `About` and
   `What`; `Hello::sources` / `Setup::sources` and `Setup::source(id)`; `SourceScope::id` and `title`;

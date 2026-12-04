@@ -111,11 +111,15 @@ talkgroup. Recording each site, you'd get the same call several times. By defaul
 **How it works.** Calls on two sites of the same system are copies of each other when they're on
 the same talkgroup and began within 3 seconds of each other, one from each site. Every copy is
 recorded. When the last one ends, the best copy is saved. Another copy is dropped only when the
-saved one holds all of it: the same time (give or take 3 seconds), the same talkers, and decoded at
+saved one holds all of it (all it would be saved with: a scrap shorter than `minTransmissionS`, left
+out of its call anyway, doesn't count): the same time (give or take 3 seconds), the same talkers, and decoded at
 least as well (90% will do for the talkgroup's preferred site). Anything else is saved too: better
 a duplicate than a transmission lost. The log says which was dropped: "TG 101 FD Disp was heard on
 east and west: saved east's copy". Every copy saved carries the same `transmission_id` in its
-call JSON.
+call JSON. A busy talkgroup's calls can wait for another site's copies to end and then be saved
+together; they're still saved, and sent to plugins such as Broadcastify Calls, in the order they were said. A call
+that ends before one said ahead of it on its talkgroup (which missed its end and ran on to its timeout, say) waits
+for it.
 
 **Conversations or transmissions.** A call is usually the talkgroup's conversation: its
 transmissions, one talker after another, until it has been quiet for the call timeout. Sites don't
@@ -145,7 +149,10 @@ Recorder's **Preferred NAC** column also works: the site's NAC, or its RFSS and 
 least 90% of the best copy's clean audio; below that, the best copy wins anyway.
 
 **On the dashboard.** An active call heard on other sites shows **also on …** under its talkgroup
-on a system's page under **Radio system** (hover: "The same call on other sites of its system; the best copy is saved"). Live listening plays one site
+on a system's page under **Radio system** (hover: "The same call on other sites of its system; the best copy is saved").
+Once saved, its reception in the Listen list and on the talkgroup's page shows each site's copy,
+how much of it decoded cleanly, and why the one kept was kept (see
+[A saved call's reception](dashboard.md#a-saved-calls-reception)). The call JSON has the same, in `copies`. Live listening plays one site
 at a time for each talkgroup and stays with it until it goes quiet, however the sites divide the talkgroup into calls.
 
 **Turning it off.** **One copy per multi-site call** on the **Recording** tab
@@ -180,8 +187,9 @@ Check which field the message names; if you edited the config by hand, check dec
 them one system**, or move one under **Sites**), or **One copy per multi-site call** is
 off. Or the grants came more than 3 seconds apart.
 
-**Calls from one site never get kept.** Its copies decode less cleanly than another site's. Add a
-**Preferred Site** for the talkgroups you want from it, or improve its reception.
+**Calls from one site never get kept.** Its copies decode less cleanly than another site's: open a
+call's reception to compare the sites' clean audio and signal. Add a **Preferred Site** for the
+talkgroups you want from it, or improve its reception.
 
 **A neighbouring site was added but records nothing.** No source covers its control channel. Its
 site card shows **CC → none**.

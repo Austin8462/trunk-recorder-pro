@@ -47,7 +47,8 @@ RTLSDR_SERIAL=<serial> cargo test -p rtlsdr-nusb --test hardware -- --ignored --
 Application release discovery has deterministic offline fixtures in `release_check.rs`:
 strict SemVer and eligibility, complete/failed pagination, malformed metadata and bounds,
 rate-limit timing, monotonic freshness, stale retention/recovery, simultaneous requests and
-CLI output. `store.rs` tests the shared HTTP response wrapper against loopback sockets;
+CLI output. The CLI parser regression keeps both `--json` and upstream `--patterns`
+from consuming the following positional argument. `store.rs` tests the shared HTTP response wrapper against loopback sockets;
 existing plugin/interface tests protect their selection/install policy. Dashboard render
 assertions cover stale badges, timestamps, errors and manual controls. No GitHub token,
 production inputs or live release dependency is needed. The optional ignored
