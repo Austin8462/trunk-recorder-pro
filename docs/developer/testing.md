@@ -219,23 +219,29 @@ cargo test --release -p trunk-core --lib --locked dsp::channelizer::tests::filte
 ```
 
 This shares the same synthetic voice fixture, adds a weak-signal-only control,
-and compares the original FFT/tap geometry with one preserving the low-rate
-filter transition in Hz. It covers direct IQ and real conversion, uses a
+and compares the legacy coarse stage with the default filtering, which adds a
+fine FIR at head rate when the wideband transition is too wide. It covers direct IQ and real conversion, uses a
 carrier exactly on a bin of every geometry, and holds decoder batching fixed.
 The unchanged high-rate geometry must reproduce interference loss; controls
 and the proposed geometry must recover the complete ordered known payloads
-without erasures or FEC corrections. The explicit old geometry remains a
-failing counterfactual; the new default scales its geometry to preserve narrow
-filtering. Neither
-experiment proves an original production RF condition. The ordinary core tests
-assert close-carrier rejection, passband gain and high-rate pre-roll identity.
+without erasures or FEC corrections. The explicit coarse-only geometry remains a failing counterfactual. The default
+keeps source FFT hops and decoder clocks unchanged; its added filter runs after
+the NCO. Neither experiment proves an original production RF condition. The ordinary core tests
+assert close-carrier rejection, passband gain, unchanged FFT hops/decoder clocks,
+and fine-filter history across both pre-roll and newly opened live heads.
+
+When a recorded corpus comparison flags a missing/new call on different
+frequencies, inspect the saved canonical transmission IDs and sites before
+calling it lost voice: multi-site selection may have kept a different copy.
+Compare actual frame counts and payloads as well. Keep the original corpus
+verdict and inspect any control-message or good-frame losses separately.
 
 For an approved recorded CQPSK P25 Phase 1 input, `airspy_recorded` separates FIR/FFT
 geometry from decoder batching. Supply a raw IQ path, `cu8|cs16|cf32`, source
 rate, channel offset, start and duration in seconds, hexadecimal NAC and an
 explicit offset correction in Hz. It compares legacy, larger-FFT/original-taps
-and scaled geometries, then replays each identical channel vector in fixed and
-native chunks. It prints frame counts and payload hashes, not speech. This is a
+and scaled geometries plus the current default, then replays each identical
+channel vector in fixed and native chunks. It prints frame counts and payload hashes, not speech. This is a
 focused diagnostic; it does not replace the full engine corpus or establish a
 production cause. Inputs and any approval required for them stay outside Git.
 
@@ -245,8 +251,8 @@ first head's filter construction, separately from its processing timer. Compare
 cheaper because it recovers less voice. These are wall-work measurements, not
 retired-instruction counts or a production scheduling guarantee.
 
-The setup measurement compares FFT response construction with the original direct
-transform, including generic DSP clocks above the R2's supported rates. It reports
+The setup measurement compares coarse FFT response construction with the original
+direct transform, including generic DSP clocks above the R2's supported rates. It reports
 first-head and cached-head setup separately, and checks the full selected response
 against the direct calculation within floating-point error. It does not assert a
 host-specific wall-clock deadline. Ordinary tests check this response at both

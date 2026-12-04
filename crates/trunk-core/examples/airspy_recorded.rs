@@ -39,8 +39,9 @@ fn main() {
     let legacy_chunk = 12_288 / decim;
     let mut n = 16_384;
     while rate / n as f64 > 2_500_000.0 / 16_384.0 { n *= 2; }
-    for (name, fft, taps) in [("legacy", 16_384, 4097), ("fft_only", n, 4097), ("scaled", n, n / 4 + 1)] {
-        let mut chz = Channelizer::with_size(rate, old_rate, 0.0, fft, taps);
+    for (name, fft, taps, default) in [("legacy", 16_384, 4097, false), ("fft_only", n, 4097, false), ("scaled", n, n / 4 + 1, false), ("default", 16_384, 4097, true)] {
+        let mut chz = if default { Channelizer::new(rate, old_rate, 0.0) }
+            else { Channelizer::with_size(rate, old_rate, 0.0, fft, taps) };
         let (head, _, _) = chz.add_head(offset + correction, 7000.0, 0.0);
         let native_chunk = (fft - taps + 1) / decim;
         let mut channel = Vec::new();

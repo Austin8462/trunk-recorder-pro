@@ -2,7 +2,8 @@
 //! multi-head `filter_engine`. One forward N-point FFT of each wideband block
 //! serves every channel ("head"); a head costs an M-bin window × filter
 //! multiply, an M-point inverse FFT (which also decimates by D = N/M) and a
-//! phase rotation. 32 channels at 2.4 MSPS cost ~1 % of one core.
+//! phase rotation. Where that broad filter is insufficient, a short FIR
+//! finishes filtering at head rate. 32 channels at 2.4 MSPS cost ~1 % of one core.
 //!
 //! Timing is absolute: block b holds input samples [b·L, (b+1)·L), and output
 //! sample k of every head corresponds to input sample k·D — so a head's output
@@ -23,11 +24,45 @@ use std::sync::Arc;
 use num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 
-use super::filters::blackman_sinc;
+use super::filters::{blackman_sinc, lowpass};
 
 pub type HeadId = u32;
 
+/// A causal FIR at a head's rate. Coefficients are shared; history is per head.
+struct FineFilter {
+    taps: Arc<[f32]>,
+    ring: Vec<Complex32>,
+    pos: usize,
+}
+
+impl FineFilter {
+    fn new(taps: Arc<[f32]>) -> Self {
+        let ring = vec![Complex32::default(); taps.len()];
+        FineFilter { taps, ring, pos: 0 }
+    }
+
+    fn process(&mut self, iq: &mut [Complex32]) {
+        let n = self.ring.len();
+        for value in iq {
+            self.ring[self.pos] = *value;
+            let mut out = Complex32::default();
+            for (k, &tap) in self.taps.iter().enumerate() {
+                out += self.ring[(self.pos + n - k) % n] * tap;
+            }
+            self.pos = (self.pos + 1) % n;
+            *value = out;
+        }
+    }
+}
+
+struct Filter {
+    cutoff: i64,
+    response: Vec<Complex32>,
+    fine: Option<Arc<[f32]>>,
+}
+
 struct Head {
+    fine: Option<FineFilter>,
     bin: usize,
     /// Output-rate NCO for the sub-bin residual, rad/sample.
     residual: f64,
@@ -58,13 +93,20 @@ pub struct Channelizer {
     fill: usize,
     block: u64,
     heads: BTreeMap<HeadId, Head>,
-    filters: Vec<(i64, Vec<Complex32>)>,
+    filters: Vec<Filter>,
+    fine_taps: usize,
     next_id: HeadId,
 }
 
 /// Narrowest noise-floor slice ([`floor_slices`]), Hz: a 12.5 kHz channel
 /// fills under half of one, so a slice's median stays on the noise.
 const MIN_FLOOR_SLICE_HZ: f64 = 30_000.0;
+
+const FFT_SIZE: usize = 16_384;
+const FILTER_TAPS: usize = 4097;
+/// A Blackman transition of at most about 3 kHz from cutoff to stopband.
+/// Keep the broad FFT stage's timing; finish a wider transition at head rate.
+const MAX_HZ_PER_TAP: f64 = 1000.0;
 
 /// How many slices to measure the noise floor of a band `fs` wide in
 /// ([`Channelizer::noise_profile`]): 64, or fewer (a power of two) where 64
@@ -100,18 +142,21 @@ impl Channelizer {
     /// `fs`: wideband rate. `min_output_rate`: the lowest per-channel rate any
     /// decoder needs. `history_s`: seconds of spectra kept for pre-roll.
     pub fn new(fs: f64, min_output_rate: f64, history_s: f64) -> Self {
-        // Keep the Blackman transition at least as narrow in Hz as at
-        // 2.5 MS/s. Fixed taps broadened it with fs, admitting strong nearby
-        // carriers before the voice decoder's nonlinear front end.
         assert!(fs.is_finite() && fs > 0.0, "channelizer: source rate must be finite and positive");
-        let mut n = 16_384usize;
-        while fs / n as f64 > 2_500_000.0 / 16_384.0 {
-            n = n.checked_mul(2).expect("channelizer: source rate is too high");
+        let mut c = Self::with_size(fs, min_output_rate, history_s, FFT_SIZE, FILTER_TAPS);
+        if fs / (FILTER_TAPS - 1) as f64 > MAX_HZ_PER_TAP {
+            // Keep FFT hops and receiver update cadence unchanged. The
+            // extra narrow filtering runs after decimation and the NCO.
+            let span = ((c.output_rate / MAX_HZ_PER_TAP).ceil() as usize).max(64)
+                .checked_next_power_of_two().expect("channelizer: output rate is too high");
+            c.fine_taps = span + 1;
+            // Keep the requested pre-roll plus enough earlier spectra to
+            // warm a new head's FIR without returning its settling samples.
+            let warm = span.div_ceil(c.l / c.decim);
+            c.hist_cap += warm;
+            c.spectra.resize(c.hist_cap * c.n, Complex32::default());
         }
-        // A larger FFT must not also change the clock already delivered
-        // to decoders, including sources above the Airspy R2's rates.
-        let head_rate = output_rate(fs, min_output_rate, 16_384);
-        Self::with_size(fs, head_rate, history_s, n, n / 4 + 1)
+        c
     }
 
     pub fn with_size(fs: f64, min_output_rate: f64, history_s: f64, n: usize, p: usize) -> Self {
@@ -145,6 +190,7 @@ impl Channelizer {
             block: 0,
             heads: BTreeMap::new(),
             filters: Vec::new(),
+            fine_taps: 0,
             next_id: 1,
         }
     }
@@ -186,15 +232,22 @@ impl Channelizer {
         let residual_hz = offset_hz - bin as f64 * self.fs / self.n as f64;
         let filter = self.filter_for(cutoff_hz);
         let mut head = Head {
+            fine: self.filters[filter].fine.clone().map(FineFilter::new),
             bin: bin.rem_euclid(n) as usize,
             residual: -2.0 * PI * residual_hz / self.output_rate,
             filter,
             buf: vec![Complex32::default(); self.m],
             out: vec![Complex32::default(); self.l / self.decim],
         };
-        // Blocks [block − replay, block − 1] are stored; the next block is live.
-        let replay = self.history_count.min((preroll_s * self.fs / self.l as f64).ceil() as usize);
+        // A new fine FIR needs earlier head samples, including when no
+        // pre-roll is requested. Reserve those blocks if older air was
+        // discarded; at time zero the missing past is correctly silence.
+        let warm = head.fine.as_ref().map_or(0, |f| (f.taps.len() - 1).div_ceil(head.out.len()));
+        let available = if self.block > self.history_count as u64 { self.history_count.saturating_sub(warm) } else { self.history_count };
+        let replay = available.min((preroll_s * self.fs / self.l as f64).ceil() as usize);
         let start_block = self.block - replay as u64;
+        let warm = warm.min(self.history_count - replay);
+        for b in start_block - warm as u64..start_block { self.run_head(&mut head, b); }
         let mut pre = Vec::with_capacity(replay * head.out.len());
         for b in start_block..self.block {
             self.run_head(&mut head, b);
@@ -366,18 +419,17 @@ impl Channelizer {
 
     fn filter_for(&mut self, cutoff_hz: f64) -> usize {
         let key = cutoff_hz.round() as i64;
-        if let Some(i) = self.filters.iter().position(|(k, _)| *k == key) {
+        if let Some(i) = self.filters.iter().position(|f| f.cutoff == key) {
             return i;
         }
         // Blackman windowed sinc → its N-point spectrum, keeping the M bins
-        // around DC, with the overlap-save 1/N folded in. A direct f64 DFT of
-        // just those bins keeps the stopband exact.
+        // around DC, with the overlap-save 1/N folded in.
         let (n, p, m) = (self.n, self.p, self.m);
         let fc = cutoff_hz / self.fs;
         let h = blackman_sinc(p, fc);
         let sum: f64 = h.iter().sum();
-        // Use the planned FFT instead of M * P trigonometric terms. Long
-        // high-rate filters must not stall the first grant's source lock.
+        // Use the planned FFT instead of M * P trigonometric terms, so
+        // constructing the first filter does not stall a grant's source lock.
         // Separate buffers preserve any partly filled live input block.
         let mut taps = vec![Complex32::default(); n];
         for (out, &tap) in taps.iter_mut().zip(&h) { out.re = (tap / sum) as f32; }
@@ -387,7 +439,13 @@ impl Channelizer {
             let src = if k < m / 2 { k } else { n - m + k };
             spectrum[src] / n as f32
         }).collect();
-        self.filters.push((key, f));
+        // A wide head cannot be narrowed beyond its Nyquist limit. Keep
+        // the existing behavior for that configuration rather than making
+        // an invalid fine-filter prototype.
+        let fine = if self.fine_taps > 0 && cutoff_hz > 0.0 && cutoff_hz < self.output_rate / 2.0 {
+            Some(Arc::<[f32]>::from(lowpass(self.fine_taps, cutoff_hz / self.output_rate)))
+        } else { None };
+        self.filters.push(Filter { cutoff: key, response: f, fine });
         self.filters.len() - 1
     }
 
@@ -419,7 +477,7 @@ impl Channelizer {
         let (n, m, l, decim) = (self.n, self.m, self.l, self.decim);
         let slot = (b as usize % self.hist_cap) * n;
         let s = &self.spectra[slot..slot + n];
-        let f = &self.filters[h.filter].1;
+        let f = &self.filters[h.filter].response;
         let half = m / 2;
         for k in 0..m {
             let src = if k < half { (h.bin + k) % n } else { (h.bin + n + k - m) % n };
@@ -440,6 +498,7 @@ impl Channelizer {
             h.out[j] = h.buf[keep_from + j] * c;
             c *= rot;
         }
+        if let Some(fine) = &mut h.fine { fine.process(&mut h.out); }
     }
 }
 
@@ -546,19 +605,21 @@ mod tests {
     }
     #[test]
     fn close_tone_rejection_stays_narrow_at_high_source_rates() {
-        for fs in [2_500_000.0, 10_000_000.0] {
-            // On a bin at both rates, so this measures the filter rather
-            // than the rounded tuning bin's residual offset.
-            let center = 100_097.65625;
+        // Generic DSP rates, including both sides of the fine-filter
+        // boundary; these are not advertised Airspy hardware settings.
+        for fs in [2_500_000.0, 3_200_000.0, 4_096_000.0, 4_096_001.0, 6_144_000.0, 10_000_000.0, 20_000_000.0, 61_440_000.0] {
+            // An exact bin at every rate: isolate filtering from tuning.
+            let center = 0.0;
             for delta in [1000.0, 10_000.0] {
                 let mut c = Channelizer::new(fs, 24_000.0, 0.0);
                 let (head, _, _) = c.add_head(center, 7000.0, 0.0);
-                let x = tone(fs, center + delta, 8 * c.l);
+                let settle = ((c.p - 1) / c.decim + c.fine_taps.saturating_sub(1)).div_ceil(c.l / c.decim).max(2);
+                let x = tone(fs, center + delta, (settle + 8) * c.l);
                 let (mut power, mut count, mut at) = (0.0f64, 0usize, 0);
                 while at < x.len() {
                     let (used, ran) = c.feed(&x[at..]);
                     at += used;
-                    if ran && c.block > 2 {
+                    if ran && c.block > settle as u64 {
                         let out = c.output(head).unwrap();
                         power += out.iter().map(|v| v.norm_sqr() as f64).sum::<f64>();
                         count += out.len();
@@ -575,7 +636,7 @@ mod tests {
     fn high_rate_preroll_matches_the_same_live_air() {
         let mut c = Channelizer::new(10_000_000.0, 24_000.0, 0.05);
         let (head, _, _) = c.add_head(-887_500.0, 7000.0, 0.0);
-        let x = tone(c.fs, -887_350.0, 8 * c.l);
+        let x = tone(c.fs, -887_350.0, 64 * c.l);
         let (mut live, mut at) = (Vec::new(), 0);
         while at < x.len() {
             let (used, ran) = c.feed(&x[at..]);
@@ -589,7 +650,46 @@ mod tests {
     }
 
     #[test]
-    fn default_filter_sizing_preserves_existing_decoder_rates() {
+    fn fine_filter_matches_direct_convolution_across_input_chunks() {
+        let taps: Arc<[f32]> = lowpass(65, 7000.0 / 39_062.5).into();
+        let input = gauss_noise(271, 0.1);
+        let expected: Vec<_> = (0..input.len()).map(|i| {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for k in 0..taps.len().min(i + 1) {
+                re += input[i - k].re as f64 * taps[k] as f64;
+                im += input[i - k].im as f64 * taps[k] as f64;
+            }
+            Complex32::new(re as f32, im as f32)
+        }).collect();
+        let mut fine = FineFilter::new(taps);
+        let mut got = input;
+        let (mut at, mut step) = (0, 0);
+        while at < got.len() {
+            let end = (at + [1, 17, 48, 3][step % 4]).min(got.len());
+            fine.process(&mut got[at..end]);
+            at = end;
+            step += 1;
+        }
+        assert!(got.iter().zip(&expected).all(|(a, b)| (*a - *b).norm() < 1e-6));
+    }
+
+    #[test]
+    fn late_high_rate_head_is_warm_without_returning_preroll() {
+        let mut c = Channelizer::new(10_000_000.0, 24_000.0, 0.0);
+        let (live, _, _) = c.add_head(-887_500.0, 7000.0, 0.0);
+        let iq = gauss_noise(17 * c.l, 0.1);
+        let split = 16 * c.l;
+        let mut at = 0;
+        while at < split { at += c.feed(&iq[at..split]).0; }
+        let (late, pre, start) = c.add_head(-887_500.0, 7000.0, 0.0);
+        assert!(pre.is_empty());
+        assert_eq!(start, c.sample_position());
+        assert!(c.feed(&iq[split..]).1);
+        assert_eq!(c.output(late), c.output(live));
+    }
+
+    #[test]
+    fn default_filtering_preserves_existing_fft_hops_and_decoder_rates() {
         // Generic DSP clocks, not a list of rates supported by one radio.
         for (fs, min, expected) in [
             (2_400_000.0, 24_000.0, 37_500.0),
@@ -599,7 +699,13 @@ mod tests {
             (61_440_000.0, 24_000.0, 240_000.0),
             (20_000_000.0, 96_000.0, 156_250.0),
         ] {
-            assert_eq!(Channelizer::new(fs, min, 0.0).output_rate(), expected);
+            let mut c = Channelizer::new(fs, min, 0.0);
+            assert_eq!(c.output_rate(), expected);
+            assert_eq!(c.fft_size(), 16_384);
+            assert_eq!(c.l, 12_288);
+            let (head, _, _) = c.add_head(0.0, 7000.0, 0.0);
+            assert!(c.feed(&vec![Complex32::default(); c.l]).1);
+            assert_eq!(c.output(head).unwrap().len(), 12_288 / c.decim);
         }
     }
 
@@ -620,7 +726,7 @@ mod tests {
     }
 
     fn response_error(c: &Channelizer, expected: &[Complex32]) -> f32 {
-        let got = &c.filters[0].1;
+        let got = &c.filters[0].response;
         assert_eq!(got.len(), expected.len());
         assert!(got.iter().chain(expected).all(|v| v.re.is_finite() && v.im.is_finite()));
         // Undo the common 1/N FFT normalization: absolute gain error.

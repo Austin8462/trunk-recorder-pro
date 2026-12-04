@@ -242,42 +242,42 @@ CyberEther's multi-head `filter_engine`. One forward FFT per block serves every 
 
 | Parameter | Value |
 |---|---|
-| Scale S | smallest power of two ≥ 1 with fs/S ≤ 2.5 MSPS |
-| FFT size N | 16,384 × S |
-| Filter taps P | 4,096 × S + 1 (Blackman windowed-sinc, unit DC gain) |
-| New samples per block L = N − P + 1 | 12,288 × S (5.12 ms at 2.4 MSPS, 4.92 ms at 10 MSPS) |
-| Decimation D | largest power of two with D ≤ 256 and fs/D ≥ 24 kHz (default preserves existing decoder clocks) |
-| Bins per head M = N/D | 256 at both 2.4 and 10 MSPS |
+| FFT size N | 16,384 |
+| Coarse filter taps P | 4,097 (Blackman windowed-sinc, unit DC gain) |
+| New samples per block L = N − P + 1 | 12,288 (5.12 ms at 2.4 MSPS, 1.23 ms at 10 MSPS) |
+| Decimation D | largest power of two with D ≤ 256 and fs/D ≥ 24 kHz |
+| Bins per head M = N/D | 256 at 2.4 MSPS, 64 at 10 MSPS |
 | Head output rate fs/D | 37.5 kHz at 2.4 MSPS, 39.0625 kHz at 10 MSPS |
-| Bin spacing fs/N | 146.5 Hz at 2.4 MSPS, 152.6 Hz at 10 MSPS |
+| Bin spacing fs/N | 146.5 Hz at 2.4 MSPS, 610.4 Hz at 10 MSPS |
 
-The default grows the FFT and taps together above 2.5 MSPS: a fixed tap count
-broadened the transition in Hz and let a strong close carrier reach the voice
-decoder's nonlinear front end. Rates at or below 2.5 MSPS retain their geometry.
-Higher-rate filtering intentionally changes; FFT work and first-head filter setup
-also grow. Filter responses use the planned forward FFT and are cached per cutoff;
-separate temporary buffers preserve partly filled live input when adding a filter.
-The existing decoder output rates are preserved as N grows. Block and filter
-durations depend on the power-of-two scale, with up
-to about 9.83 ms per block and 1.64 ms group delay just above a scale boundary.
-Explicit `with_size` remains available for experiments. Noise and waterfall
-levels are per FFT bin: increasing N narrows the bins and changes their reported
-levels, so account for bin width when comparing high-rate runs before and after
-this change. The source's component-peak meter runs before the channelizer and
-is independent of this sizing.
+Above 4.096 MSPS the coarse FIR's transition in Hz grows too wide. The default
+adds a fine Blackman FIR after each head's NCO, at the decimated rate, using the
+same cutoff. Its span is the next power of two at least `head_rate / 1000`, at
+least 64; it has span + 1 taps (65 at 6 and 10 MSPS). A cutoff at or above the
+head's Nyquist limit keeps the existing coarse path. Coefficients are cached
+per cutoff and shared; each head has independent FIR history. The added delay
+is half the span divided by head rate (0.82 ms at 10 MSPS).
+
+This keeps source FFT blocks, decoder clocks, receiver update cadence and the
+spectrum's binning unchanged. Source component-peak and clipping meters run
+before the channelizer, so the fine filter does not change those measurements. Explicit `with_size` constructs the coarse stage
+only, for controlled experiments. Coarse responses use the planned forward FFT
+instead of a selected-bin direct transform; temporary buffers preserve any
+partly filled live input.
+
 
 Output rate by sample rate: 2.4 MSPS → D 64, 37.5 kHz; 3.2 MSPS → D 128, 25 kHz; 6 MSPS →
 D 128, 46.875 kHz; 8 MSPS → D 256, 31.25 kHz; 10 MSPS → D 256, 39.0625 kHz.
 
 **A head** is one channel being listened to. `add_head(offset, cutoff, preroll_s)`:
 - picks the nearest bin to the offset and a residual NCO for the remainder;
-- takes the filter for that cutoff (cached; a direct DFT of the 4,097-tap filter at only the M
-  bins around DC);
+- takes the cached coarse FFT response and optional fine FIR kernel for the cutoff;
 - per block: multiplies M bins of the shared spectrum by the filter, runs an M-point inverse FFT
   (this is the decimation), keeps the valid outputs, applies the overlap-save phase correction
-  (exact integer arithmetic mod N) and the residual NCO.
+  (exact integer arithmetic mod N) and the residual NCO. The fine FIR then filters the head output.
 
-So each extra channel costs an M-point inverse FFT, not another full-rate filter.
+Each extra channel costs an M-point inverse FFT and, where needed, a short FIR
+at head rate, without another full-rate filter.
 
 **Head cutoffs (one-sided):**
 
@@ -301,7 +301,10 @@ analog receiver's (the digital receivers' matched filters take the wider band).
 blocks × 16,384 × 8 bytes ≈ 26 MB per source at 2.4 MSPS). `add_head` replays up to `prerollS`
 of stored blocks (M-point work only) so a voice channel opened when a grant arrives starts with
 the air *before* the grant. It also returns the absolute input-sample index of the head's first
-output, which ties frame times to the source clock. Live and replayed output are identical.
+output, which ties frame times to the source clock. Live and replayed output are identical. A fine FIR first warms from earlier
+spectra, which are not returned to the decoder. Its warm-up spectra are kept in
+addition to the configured history, so they do not shorten requested pre-roll.
+A head with no requested pre-roll is warmed too.
 
 **Other outputs from the same spectra:** the waterfall (`power_spectrum`), the noise floor per
 slice (`noise_profile`: median |X|² / ln 2, in `floor_slices(fs)` slices: 64, fewer where a slice

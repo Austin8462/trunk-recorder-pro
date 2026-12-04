@@ -1,5 +1,5 @@
 //! Isolate the rate-dependent adjacent-signal failure from callback queues.
-//! Runs synthetic weak-signal controls and compares two FIR/FFT geometries.
+//! Runs synthetic weak-signal controls and compares legacy and default channel filtering.
 
 #[path = "../../../research/airspy-rate/signal.rs"]
 mod fixture;
@@ -12,7 +12,7 @@ use trunk_core::p25::diversity::BankConfig;
 use trunk_core::trunk::frames::VoiceFrame;
 use trunk_core::trunk::voice::{self, TrackerOut, VoiceKind, VoiceParams, VoiceSpec};
 
-fn decode(signal: &Signal, rate: f64, real: bool, tone: Tone, n: usize, p: usize) -> (Vec<VoiceFrame>, f64, f64) {
+fn decode(signal: &Signal, rate: f64, real: bool, tone: Tone, default: bool) -> (Vec<VoiceFrame>, f64, f64, usize) {
     // This carrier is exactly on a bin of every geometry, isolating filter
     // selectivity from rounded-bin residual tuning.
     let (adc, mut iq) = input(signal, rate, &[100_097.65625], real, Some(tone));
@@ -21,7 +21,9 @@ fn decode(signal: &Signal, rate: f64, real: bool, tone: Tone, n: usize, p: usize
         for chunk in adc.chunks(65_536) { converter.push(chunk, &mut iq); }
     }
     let setup = Instant::now();
-    let mut chz = Channelizer::with_size(rate, 24_000.0, 0.0, n, p);
+    let mut chz = if default { Channelizer::new(rate, 24_000.0, 0.0) }
+        else { Channelizer::with_size(rate, 24_000.0, 0.0, 16_384, 4097) };
+    let fft = chz.fft_size();
     let (head, _, _) = chz.add_head(100_097.65625, 7000.0, 0.0);
     let setup_ms = setup.elapsed().as_secs_f64() * 1000.0;
     let mut decoder = voice::build(&VoiceSpec {
@@ -53,7 +55,7 @@ fn decode(signal: &Signal, rate: f64, real: bool, tone: Tone, n: usize, p: usize
     for o in out {
         if o.slot == 0 { if let TrackerOut::Audio(_, f) = o.out { frames.push(f); } }
     }
-    (frames, t.elapsed().as_secs_f64() / (iq.len() as f64 / rate) * 100.0, setup_ms)
+    (frames, t.elapsed().as_secs_f64() / (iq.len() as f64 / rate) * 100.0, setup_ms, fft)
 }
 
 fn main() {
@@ -65,18 +67,18 @@ fn main() {
         for (name, separation, amplitude) in [("weak_control", 10_000.0, 0.0), ("tone_10k", 10_000.0, 0.36), ("tone_12k5", 12_500.0, 0.36)] {
             for rate in [2.5e6, 10e6] {
                 for real in [false, true] {
-                    let geometries: &[(usize, usize)] = if rate == 10e6 { &[(16_384, 4097), (65_536, 16_385)] } else { &[(16_384, 4097)] };
-                    for &(n, p) in geometries {
+                    for default in [false, true] {
+                        let frontend = if default { "default" } else { "legacy" };
                         let tone = Tone { separation_hz: separation, desired_gain: 0.03, amplitude };
-                        let (frames, work, setup) = decode(&signal, rate, real, tone, n, p);
+                        let (frames, work, setup, fft) = decode(&signal, rate, real, tone, default);
                         let exact = frames.iter().filter(|f| signal.expected.contains(&f.bits)).count();
                         let corrected: u32 = frames.iter().map(|f| f.errs).sum();
                         let bits: Vec<_> = frames.iter().map(|f| f.bits.clone()).collect();
                         let clean = frames.len() == expected && corrected == 0 && frames.iter().all(|f| !f.erased) && bits == signal.expected;
-                        println!("filter_probe case={name} modulation={modulation:?} rate={rate} real={real} fft={n} taps={p} frames={} exact={exact} corrected={corrected} complete={clean} work_pct={work:.2} setup_ms={setup:.2}", frames.len());
+                        println!("filter_probe case={name} modulation={modulation:?} rate={rate} real={real} frontend={frontend} fft={fft} frames={} exact={exact} corrected={corrected} complete={clean} work_pct={work:.2} setup_ms={setup:.2}", frames.len());
                         if !clean {
-                            if rate == 10e6 && n == 16_384 && amplitude > 0.0 { old_failures += 1; }
-                            else { failures.push(format!("{name} {modulation:?} rate={rate} real={real} fft={n}")); }
+                            if rate == 10e6 && !default && amplitude > 0.0 { old_failures += 1; }
+                            else { failures.push(format!("{name} {modulation:?} rate={rate} real={real} frontend={frontend}")); }
                         }
                     }
                 }
