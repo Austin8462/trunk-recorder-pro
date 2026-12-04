@@ -100,7 +100,18 @@ impl Channelizer {
     /// `fs`: wideband rate. `min_output_rate`: the lowest per-channel rate any
     /// decoder needs. `history_s`: seconds of spectra kept for pre-roll.
     pub fn new(fs: f64, min_output_rate: f64, history_s: f64) -> Self {
-        Self::with_size(fs, min_output_rate, history_s, 16384, 4097)
+        // Keep the Blackman transition at least as narrow in Hz as at
+        // 2.5 MS/s. Fixed taps broadened it with fs, admitting strong nearby
+        // carriers before the voice decoder's nonlinear front end.
+        assert!(fs.is_finite() && fs > 0.0, "channelizer: source rate must be finite and positive");
+        let mut n = 16_384usize;
+        while fs / n as f64 > 2_500_000.0 / 16_384.0 {
+            n = n.checked_mul(2).expect("channelizer: source rate is too high");
+        }
+        // A larger FFT must not also change the clock already delivered
+        // to decoders, including sources above the Airspy R2's rates.
+        let head_rate = output_rate(fs, min_output_rate, 16_384);
+        Self::with_size(fs, head_rate, history_s, n, n / 4 + 1)
     }
 
     pub fn with_size(fs: f64, min_output_rate: f64, history_s: f64, n: usize, p: usize) -> Self {
@@ -534,4 +545,63 @@ mod tests {
         let expect = c.noise_in_band(floor, 14_000.0);
         assert!(db(head_p / expect).abs() < 0.7, "head noise vs expected: {:.2} dB", db(head_p / expect));
     }
+    #[test]
+    fn close_tone_rejection_stays_narrow_at_high_source_rates() {
+        for fs in [2_500_000.0, 10_000_000.0] {
+            // On a bin at both rates, so this measures the filter rather
+            // than the rounded tuning bin's residual offset.
+            let center = 100_097.65625;
+            for delta in [1000.0, 10_000.0] {
+                let mut c = Channelizer::new(fs, 24_000.0, 0.0);
+                let (head, _, _) = c.add_head(center, 7000.0, 0.0);
+                let x = tone(fs, center + delta, 8 * c.l);
+                let (mut power, mut count, mut at) = (0.0f64, 0usize, 0);
+                while at < x.len() {
+                    let (used, ran) = c.feed(&x[at..]);
+                    at += used;
+                    if ran && c.block > 2 {
+                        let out = c.output(head).unwrap();
+                        power += out.iter().map(|v| v.norm_sqr() as f64).sum::<f64>();
+                        count += out.len();
+                    }
+                }
+                let db = 10.0 * (power / count as f64).log10();
+                if delta == 1000.0 { assert!(db.abs() < 0.2, "{fs}: passband {db} dB"); }
+                else { assert!(db < -65.0, "{fs}: close carrier leaked at {db} dB"); }
+            }
+        }
+    }
+
+    #[test]
+    fn high_rate_preroll_matches_the_same_live_air() {
+        let mut c = Channelizer::new(10_000_000.0, 24_000.0, 0.05);
+        let (head, _, _) = c.add_head(-887_500.0, 7000.0, 0.0);
+        let x = tone(c.fs, -887_350.0, 8 * c.l);
+        let (mut live, mut at) = (Vec::new(), 0);
+        while at < x.len() {
+            let (used, ran) = c.feed(&x[at..]);
+            at += used;
+            if ran { live.extend_from_slice(c.output(head).unwrap()); }
+        }
+        let (_, replay, start) = c.add_head(-887_500.0, 7000.0, 0.02);
+        assert!(!replay.is_empty());
+        assert_eq!(start % c.decim as u64, 0);
+        assert_eq!(replay, live[(start / c.decim as u64) as usize..]);
+    }
+
+    #[test]
+    fn default_filter_sizing_preserves_existing_decoder_rates() {
+        // Generic DSP clocks, not a list of rates supported by one radio.
+        for (fs, min, expected) in [
+            (2_400_000.0, 24_000.0, 37_500.0),
+            (2_500_000.0, 24_000.0, 39_062.5),
+            (10_000_000.0, 24_000.0, 39_062.5),
+            (20_000_000.0, 24_000.0, 78_125.0),
+            (61_440_000.0, 24_000.0, 240_000.0),
+            (20_000_000.0, 96_000.0, 156_250.0),
+        ] {
+            assert_eq!(Channelizer::new(fs, min, 0.0).output_rate(), expected);
+        }
+    }
+
 }

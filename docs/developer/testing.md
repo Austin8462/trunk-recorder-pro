@@ -167,6 +167,7 @@ cargo test --release -p trunk-pro --locked same_stall_overflows -- --nocapture
 cargo test --release -p trunk-pro --locked sdr::airspy_rate::waveform_matrix -- --ignored --nocapture --test-threads=1
 cargo test --release -p trunk-pro --locked sdr::airspy_rate::five_channel_load -- --ignored --nocapture --test-threads=1
 cargo test --release -p trunk-pro --locked sdr::airspy_rate::paced_five_channel_latency -- --ignored --nocapture --test-threads=1
+cargo test --release -p trunk-pro --locked sdr::airspy_rate::paced_five_channel_with_history -- --ignored --nocapture --test-threads=1
 cargo test --release -p trunk-pro --locked sdr::airspy_rate::adjacent_tone_measurement -- --ignored --nocapture --test-threads=1
 ```
 
@@ -193,16 +194,43 @@ callback size. The callback test checks real/complex loss units without loading
 libairspy. These tests exercise different failure mechanisms; queue saturation
 in this fixture does not establish the cause of a reported RF failure.
 
-The paced test pre-generates four synthetic transmissions per channel, then
-uses separate producer/consumer threads at the nominal callback cadence. It
-reports callback scheduling lateness and source-queue wait (p99 and maximum),
-measured before conversion, and requires zero source-queue losses and all 144
-known voice frames on each of five channels. It does not emulate USB or the
-library's internal queue, application locks, grant/pre-roll work, clock fitting,
+The paced tests pre-generate four synthetic transmissions per channel, then
+use separate producer/consumer threads at the nominal callback cadence. They
+report callback scheduling lateness and source-queue wait (p99 and maximum),
+measured before conversion, and require zero source-queue losses and all 144
+known voice frames on each of five channels. The `with_history` variant retains
+one second of spectra; keep its timings separate from the minimal-history run.
+Neither emulates USB or the library's internal queue, application locks,
+grant/pre-roll work, clock fitting,
 gap filling, encoders or the production scheduler.
 
-The adjacent-tone run is exploratory: it prints the same frame/timing counts
-with a 36.5 dB stronger tone 10 or 12.5 kHz from a weak desired signal. Both
-signals remain within the synthetic ADC's rails. Its completion is not a claim
-that voice stayed clean, and the synthetic interference is not evidence that
-such a signal was present on a real receiver.
+The adjacent-tone regression prints the same frame/timing counts with a tone
+10 or 12.5 kHz away, 36.5 dB above the weak desired signal's peak amplitude.
+Both signals remain within the synthetic ADC's rails. It requires the complete
+ordered transmitted payloads, without erasures or FEC corrections, through the
+default channelizer. The synthetic interference is not evidence that such a
+signal was present on a real receiver.
+
+For a counterfactual that excludes callback/source queues, run:
+
+```bash
+cargo run --release -p trunk-core --example airspy_filter --locked
+```
+
+This shares the same synthetic voice fixture, adds a weak-signal-only control,
+and compares the original FFT/tap geometry with one preserving the low-rate
+filter transition in Hz. It covers direct IQ and real conversion, uses a
+carrier exactly on a bin of every geometry, and holds decoder batching fixed.
+The unchanged high-rate geometry must reproduce interference loss; controls
+and the proposed geometry must recover the complete ordered known payloads
+without erasures or FEC corrections. The explicit old geometry remains a
+failing counterfactual; the new default scales its geometry to preserve narrow
+filtering. Neither
+experiment proves an original production RF condition. The ordinary core tests
+assert close-carrier rejection, passband gain and high-rate pre-roll identity.
+
+The core example's `setup_ms` covers channelizer allocation/planning and the
+first head's filter construction, separately from its processing timer. Compare
+`work_pct` only on complete, equal-payload controls: a failed decoder may appear
+cheaper because it recovers less voice. These are wall-work measurements, not
+retired-instruction counts or a production scheduling guarantee.

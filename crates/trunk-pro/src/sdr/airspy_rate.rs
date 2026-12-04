@@ -2,135 +2,18 @@
 //! The ignored matrix times the actual Sink → Inbox → channelizer → voice decoder.
 
 use super::*;
-use std::f64::consts::PI;
-use trunk_core::dsp::{filters, Channelizer};
+use trunk_core::dsp::Channelizer;
 use trunk_core::mbe;
-use trunk_core::p25::{diversity::BankConfig, phase2, synth};
+use trunk_core::p25::diversity::BankConfig;
 use trunk_core::trunk::frames::VoiceFrame;
-use trunk_core::trunk::voice::{self, TrackerOut, VoiceDecoder, VoiceKind, VoiceOut, VoiceParams, VoiceSpec};
+use trunk_core::trunk::voice::{self, TrackerOut, VoiceDecoder, VoiceOut, VoiceParams, VoiceSpec};
 
-const BASE_RATE: usize = 96_000;
+#[path = "../../../../research/airspy-rate/signal.rs"]
+mod fixture;
+use fixture::{input, signal, Modulation, Signal, SEED, Tone};
+
 const REAL_BLOCK: usize = 65_536;
 const QUEUE: usize = 256;
-const SEED: (u32, u32, u32) = (0x293, 0x123, 0xabcde);
-
-#[derive(Clone, Copy, Debug)]
-enum Modulation { C4fm, Cqpsk, Phase2 }
-
-struct Signal {
-    iq: Vec<Complex32>,
-    expected: Vec<Vec<u8>>,
-    kind: VoiceKind,
-}
-
-/// The pulse shape used by the CQPSK receiver's own synthetic tests, at an
-/// integer number of samples/symbol. Signal generation is outside all timers.
-fn dqpsk(dibits: &[u8], baud: usize) -> Vec<Complex32> {
-    let sps = BASE_RATE / baud;
-    let taps = filters::rrc_taps(0.35, sps as f64, 8 * sps + 1);
-    let mut x = vec![Complex32::default(); dibits.len() * sps + taps.len()];
-    let mut phase = 0.0f64;
-    for (k, &d) in dibits.iter().enumerate() {
-        phase += [PI / 4.0, 3.0 * PI / 4.0, -PI / 4.0, -3.0 * PI / 4.0][d as usize];
-        let symbol = Complex32::from_polar(1.0, phase as f32);
-        for (j, &tap) in taps.iter().enumerate() {
-            x[k * sps + j] += symbol * tap;
-        }
-    }
-    let peak = x.iter().map(|v| v.norm()).fold(0.0f32, f32::max);
-    for v in &mut x { *v *= 0.18 / peak; }
-    x
-}
-
-fn isch(slot: usize) -> [u8; 20] {
-    // Tx2's packet helper intentionally accepts any I-ISCH. Streaming RF
-    // must instead name the real slot, or its scrambling key is misaligned.
-    let word = if slot % 4 >= 2 { 0x57_5D57_F7FF } else {
-        let value = ((slot % 4) << 5 | (slot / 4) << 3) as i8;
-        trunk_core::tables::ISCH_CODEWORDS.iter().find(|&&(_, v)| v == value).unwrap().0
-    };
-    std::array::from_fn(|i| (word >> (38 - 2 * i) & 3) as u8)
-}
-
-fn signal(modulation: Modulation) -> Signal {
-    let (mut iq, expected, kind) = match modulation {
-        Modulation::C4fm | Modulation::Cqpsk => {
-            let voice: Vec<_> = (0..36).map(synth::imbe).collect();
-            let tx = synth::Tx { nac: SEED.0 as u16, talkgroup: 1201, source: 77, cipher: None, voice: voice.clone() };
-            let frames = tx.frames();
-            let mut dibits = frames.last().unwrap().repeat(12);
-            dibits.extend(synth::dibits(&frames));
-            let iq = if matches!(modulation, Modulation::C4fm) {
-                synth::modulate(&dibits, BASE_RATE as f64, 0.0, 0.18, &mut 0.0)
-            } else { dqpsk(&dibits, 4800) };
-            (iq, voice.into_iter().map(|v| v.to_vec()).collect(), VoiceKind::Fdma)
-        }
-        Modulation::Phase2 => {
-            let voice: Vec<_> = (0..72).map(synth::ambe).collect();
-            let tx = synth::Tx2 { nac: SEED.0, sys_id: SEED.1, wacn: SEED.2, cipher: None, voice: voice.clone() };
-            let superframes = tx.superframes();
-            let mut packets: Vec<_> = (0..12 * (superframes + 1)).map(|i| {
-                let mut p = tx.mac_packet(i % 12, phase2::BURST_FACCH_U, &[0x60], None);
-                p.dibits[..20].copy_from_slice(&isch(i % 12));
-                p.dibits
-            }).collect();
-            for (mut p, at) in tx.packets() {
-                let index = 12 + (at / 0.03).round() as usize;
-                p.dibits[..20].copy_from_slice(&isch(index % 12));
-                packets[index] = p.dibits;
-            }
-            let dibits: Vec<_> = packets.into_iter().flatten().collect();
-            (dqpsk(&dibits, 6000), voice.into_iter().map(|v| v.to_vec()).collect(), VoiceKind::Tdma)
-        }
-    };
-    // Let receiver filters and diversity groups drain without inventing frames.
-    iq.resize(iq.len() + BASE_RATE / 2, Complex32::default());
-    Signal { iq, expected, kind }
-}
-
-struct Carrier { re: f64, im: f64, dr: f64, di: f64 }
-
-impl Carrier {
-    fn new(hz: f64, fs: f64) -> Self {
-        let (di, dr) = (2.0 * PI * hz / fs).sin_cos();
-        Carrier { re: 1.0, im: 0.0, dr, di }
-    }
-    fn mix(&mut self, x: Complex32) -> Complex32 {
-        let out = Complex32::new((x.re as f64 * self.re - x.im as f64 * self.im) as f32,
-                                (x.re as f64 * self.im + x.im as f64 * self.re) as f32);
-        (self.re, self.im) = (self.re * self.dr - self.im * self.di, self.re * self.di + self.im * self.dr);
-        out
-    }
-}
-
-/// Interpolate the same 96 kS/s reference onto each wideband clock, then
-/// shift it to RF. The real IF is -2 Re{u exp(-jπn/2)}, the converter's
-/// documented inverse, quantized to the ADC's 12 bits shifted up four.
-fn input(signal: &Signal, rate: f64, offsets: &[f64], real: bool, tone: Option<f64>) -> (Vec<i16>, Vec<Complex32>) {
-    let fs = if real { 2.0 * rate } else { rate };
-    let n = ((signal.iq.len() - 1) as f64 * fs / BASE_RATE as f64).floor() as usize;
-    let mut carriers: Vec<_> = offsets.iter().map(|&hz| Carrier::new(hz, fs)).collect();
-    let mut blocker = tone.map(|hz| Carrier::new(offsets[0] + hz, fs));
-    let (mut adc, mut iq) = (Vec::new(), Vec::new());
-    if real { adc.reserve(n); } else { iq.reserve(n); }
-    for k in 0..n {
-        let t = k as f64 * BASE_RATE as f64 / fs;
-        let i = t as usize;
-        let f = (t - i as f64) as f32;
-        let base = signal.iq[i] * (1.0 - f) + signal.iq[i + 1] * f;
-        let mut u: Complex32 = carriers.iter_mut().map(|c| c.mix(base)).sum::<Complex32>() / offsets.len() as f32;
-        if let Some(c) = &mut blocker {
-            // A weak desired signal and a stronger in-band neighbour; the
-            // real ADC still never clips (2 * (0.0054 + 0.36) < 1).
-            u = u * 0.03 + c.mix(Complex32::new(0.36, 0.0));
-        }
-        if real {
-            let v = -2.0 * match k % 4 { 0 => u.re, 1 => u.im, 2 => -u.re, _ => -u.im };
-            adc.push(((v * 2048.0).round().clamp(-2048.0, 2047.0) as i16) << 4);
-        } else { iq.push(u); }
-    }
-    (adc, iq)
-}
 
 struct Channel {
     head: trunk_core::dsp::HeadId,
@@ -181,7 +64,11 @@ struct Pipeline {
 
 impl Pipeline {
     fn new(signal: &Signal, rate: f64, offsets: &[f64]) -> Self {
-        let mut chz = Channelizer::new(rate, 24_000.0, 0.0);
+        Self::with_history(signal, rate, offsets, 0.0)
+    }
+
+    fn with_history(signal: &Signal, rate: f64, offsets: &[f64], history_s: f64) -> Self {
+        let mut chz = Channelizer::new(rate, 24_000.0, history_s);
         let channels: Vec<_> = offsets.iter().map(|&hz| {
             let (head, _, _) = chz.add_head(hz, 7000.0, 0.0);
             let mut decoder = voice::build(&VoiceSpec {
@@ -223,7 +110,7 @@ fn run(signal: &Signal, modulation: Modulation, rate: f64, offsets: &[f64], real
     run_with_tone(signal, modulation, rate, offsets, real, None)
 }
 
-fn run_with_tone(signal: &Signal, modulation: Modulation, rate: f64, offsets: &[f64], real: bool, tone: Option<f64>) -> Vec<Vec<VoiceFrame>> {
+fn run_with_tone(signal: &Signal, modulation: Modulation, rate: f64, offsets: &[f64], real: bool, tone: Option<Tone>) -> Vec<Vec<VoiceFrame>> {
     let (adc, iq) = input(signal, rate, offsets, real, tone);
     let mut pipeline = Pipeline::new(signal, rate, offsets);
     let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
@@ -305,10 +192,10 @@ fn waveform_matrix() {
                 for real in [false, true] {
                     let channels = run(&signal, modulation, rate, &[offset], real);
                     let frames = &channels[0];
-                    assert!(frames.len() >= 18, "{modulation:?}: decoder must recover voice, not just agree on empty output");
+                    assert_eq!(frames.len(), signal.expected.len(), "{modulation:?}: recover the complete transmission");
                     let bits: Vec<_> = frames.iter().map(|f| f.bits.clone()).collect();
                     assert!(frames.iter().all(|f| !f.erased && f.errs == 0), "clean synthetic input must need no FEC correction");
-                    assert!(bits.iter().all(|b| signal.expected.contains(b)), "decoded payload must match known transmitted bits");
+                    assert_eq!(bits, signal.expected, "decoded payloads must match the entire ordered transmission");
                     if let Some(want) = &reference { assert_eq!(&bits, want, "{modulation:?} at {offset}: rate/conversion changed voice"); }
                     else { reference = Some(bits); }
                 }
@@ -324,8 +211,8 @@ fn five_channel_load() {
     for rate in [2.5e6, 10e6] {
         let channels = run(&signal, Modulation::Cqpsk, rate, &[-800_000.0, -400_000.0, 100_000.0, 400_000.0, 800_000.0], true);
         for frames in channels {
-            assert!(frames.len() >= 18);
-            assert!(frames.iter().all(|f| !f.erased && f.errs == 0 && signal.expected.contains(&f.bits)));
+            assert!(frames.iter().all(|f| !f.erased && f.errs == 0));
+            assert_eq!(frames.iter().map(|f| f.bits.clone()).collect::<Vec<_>>(), signal.expected);
         }
     }
 }
@@ -336,13 +223,19 @@ fn five_channel_load() {
 /// sample-clock fit and gap filling.
 #[test]
 #[ignore = "paced synthetic source and five voice channels; guarded release measurement"]
-fn paced_five_channel_latency() {
+fn paced_five_channel_latency() { paced(0.0); }
+
+#[test]
+#[ignore = "paced source with a one-second spectrum history; guarded release measurement"]
+fn paced_five_channel_with_history() { paced(1.0); }
+
+fn paced(history_s: f64) {
     let mut signal = signal(Modulation::Cqpsk);
     signal.iq = signal.iq.repeat(4);
     let offsets = [-800_000.0, -400_000.0, 100_000.0, 400_000.0, 800_000.0];
     for rate in [2.5e6, 10e6] {
         let (adc, _) = input(&signal, rate, &offsets, true, None);
-        let mut pipeline = Pipeline::new(&signal, rate, &offsets);
+        let mut pipeline = Pipeline::with_history(&signal, rate, &offsets, history_s);
         let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
         let producer = std::thread::spawn(move || {
             let mut sink = Sink::new(0, tx, rate, true);
@@ -372,18 +265,20 @@ fn paced_five_channel_latency() {
         }
         let (late, tail_lost) = producer.join().unwrap();
         pipeline.finish();
-        println!("airspy_paced rate={rate} heads=5 dropped={} wait_p99_us={:.1} wait_max_us={:.1} conversion_p99_us={:.1} callback_late_p99_us={:.1} callback_late_max_us={:.1}",
+        println!("airspy_paced rate={rate} heads=5 history_s={history_s} dropped={} wait_p99_us={:.1} wait_max_us={:.1} conversion_p99_us={:.1} callback_late_p99_us={:.1} callback_late_max_us={:.1}",
             dropped + tail_lost, percentile(&waited, 0.99), percentile(&waited, 1.0), percentile(&converted, 0.99), percentile(&late, 0.99), percentile(&late, 1.0));
         assert_eq!(dropped + tail_lost, 0, "delivery fell behind on this host; inspect timing before changing a decoder");
+        let expected: Vec<_> = (0..4).flat_map(|_| signal.expected.iter().cloned()).collect();
         for c in pipeline.channels {
             assert_eq!(c.frames.len(), 4 * 36);
-            assert!(c.frames.iter().all(|f| f.errs == 0 && !f.erased && signal.expected.contains(&f.bits)));
+            assert!(c.frames.iter().all(|f| f.errs == 0 && !f.erased));
+            assert_eq!(c.frames.iter().map(|f| f.bits.clone()).collect::<Vec<_>>(), expected);
         }
     }
 }
 
-/// Exploratory interference measurement. Its counts are evidence, not a
-/// clean-input regression assertion or proof of a production RF condition.
+/// Regress the reproduced adjacent-tone fault through the default pipeline.
+/// This synthetic condition is not proof of a production RF condition.
 #[test]
 #[ignore = "strong adjacent tone isolation; guarded release measurement"]
 fn adjacent_tone_measurement() {
@@ -392,7 +287,10 @@ fn adjacent_tone_measurement() {
         for separation in [10_000.0, 12_500.0] {
             for rate in [2.5e6, 10e6] {
                 println!("airspy_adjacent modulation={modulation:?} rate={rate} separation_hz={separation} desired_gain=0.03 tone_amplitude=0.36");
-                run_with_tone(&signal, modulation, rate, &[100_000.0], true, Some(separation));
+                let channels = run_with_tone(&signal, modulation, rate, &[100_000.0], true, Some(Tone { separation_hz: separation, desired_gain: 0.03, amplitude: 0.36 }));
+                let frames = &channels[0];
+                assert!(frames.iter().all(|f| !f.erased && f.errs == 0));
+                assert_eq!(frames.iter().map(|f| f.bits.clone()).collect::<Vec<_>>(), signal.expected);
             }
         }
     }

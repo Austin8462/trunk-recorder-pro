@@ -533,7 +533,8 @@ mod tests {
             let (mut sum, mut blocks) = (0.0, 0);
             let mut bins = Vec::new();
             let mut seed = 7;
-            let iq = gauss(60 * 16_384, 0.1, &mut seed);
+            // Keep the same number of FFTs at every source rate.
+            let iq = gauss(60 * chz.fft_size(), 0.1, &mut seed);
             let mut at = 0;
             while at < iq.len() {
                 let (took, ran) = chz.feed(&iq[at..]);

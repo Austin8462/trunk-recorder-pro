@@ -180,8 +180,9 @@ Stages in order. Thread in brackets.
    `Engine::push_gap` as faint noise), feeds the wall-clock fit (`ClockFit`) and the sample meter,
    then calls `Engine::push_u8` / `push_iq`. `Feeder::idle` fills in a source quiet for over 1 s.
 4. **Channelizer** [`dsp-N`, under the source's lock]. One per source (in its `SourceRx`).
-   Collects 12,288 new samples (one block), runs one 16,384-point FFT and stores the spectrum for
-   pre-roll.
+   Collects L = N − P + 1 new samples, runs one N-point FFT and stores the spectrum for
+   pre-roll. At rates up to 2.5 MSPS, L = 12,288 and N = 16,384; at 10 MSPS these are
+   49,152 and 65,536, preserving narrow filtering in Hz.
 5. **`SourceRx::decode_block`** [`dsp-N`, under the source's lock]. Every open voice channel on
    this source: head IQ → `VoiceDecoder::push` → a `VoiceResult` (outputs routed to their calls'
    slots, reception, frequency error). The control channel carriers' head IQ is copied out
@@ -228,7 +229,8 @@ Stages in order. Thread in brackets.
    deletes files that are not to be kept once every taker has answered.
 
 Latency, roughly: driver block time (RTL about 25 ms, others about 10 ms) + up to one
-channelizer block (5.12 ms at 2.4 MSPS) + filter delay (under 1 ms) + any backlog in the
+channelizer block (5.12 ms at 2.4 MSPS, 4.92 ms at 10 MSPS) + filter delay
+(about 0.85 ms and 0.82 ms respectively) + any backlog in the
 source queue + decoder framing (C4FM timing adds about 100 ms).
 
 ---
@@ -240,13 +242,26 @@ CyberEther's multi-head `filter_engine`. One forward FFT per block serves every 
 
 | Parameter | Value |
 |---|---|
-| FFT size N | 16,384 |
-| Filter taps P | 4,097 (Blackman windowed-sinc, unit DC gain) |
-| New samples per block L = N − P + 1 | 12,288 (5.12 ms at 2.4 MSPS) |
-| Decimation D | largest power of two with D ≤ N/64 (= 256) and fs/D ≥ 24 kHz |
-| Bins per head M = N/D | 256 at 2.4 MSPS |
-| Head output rate fs/D | 37.5 kHz at 2.4 MSPS |
-| Bin spacing fs/N | 146.5 Hz at 2.4 MSPS |
+| Scale S | smallest power of two ≥ 1 with fs/S ≤ 2.5 MSPS |
+| FFT size N | 16,384 × S |
+| Filter taps P | 4,096 × S + 1 (Blackman windowed-sinc, unit DC gain) |
+| New samples per block L = N − P + 1 | 12,288 × S (5.12 ms at 2.4 MSPS, 4.92 ms at 10 MSPS) |
+| Decimation D | largest power of two with D ≤ 256 and fs/D ≥ 24 kHz (default preserves existing decoder clocks) |
+| Bins per head M = N/D | 256 at both 2.4 and 10 MSPS |
+| Head output rate fs/D | 37.5 kHz at 2.4 MSPS, 39.0625 kHz at 10 MSPS |
+| Bin spacing fs/N | 146.5 Hz at 2.4 MSPS, 152.6 Hz at 10 MSPS |
+
+The default grows the FFT and taps together above 2.5 MSPS: a fixed tap count
+broadened the transition in Hz and let a strong close carrier reach the voice
+decoder's nonlinear front end. Rates at or below 2.5 MSPS retain their geometry.
+Higher-rate filtering intentionally changes; FFT work and first-head filter setup
+also grow. The existing decoder output rates are preserved as N grows. Block and filter durations depend on the power-of-two scale, with up
+to about 9.83 ms per block and 1.64 ms group delay just above a scale boundary.
+Explicit `with_size` remains available for experiments. Noise and waterfall
+levels are per FFT bin: increasing N narrows the bins and changes their reported
+levels, so account for bin width when comparing high-rate runs before and after
+this change. The source's component-peak meter runs before the channelizer and
+is independent of this sizing.
 
 Output rate by sample rate: 2.4 MSPS → D 64, 37.5 kHz; 3.2 MSPS → D 128, 25 kHz; 6 MSPS →
 D 128, 46.875 kHz; 8 MSPS → D 256, 31.25 kHz; 10 MSPS → D 256, 39.0625 kHz.
