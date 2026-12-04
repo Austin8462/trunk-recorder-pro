@@ -1603,3 +1603,21 @@ table.taps tr.auto td { color: var(--muted); }
 .products { list-style: none; margin: 2px 0 4px; padding: 0 8px; display: flex; flex-direction: column; gap: 2px; grid-column: 1 / -1; }
 .products li { display: flex; align-items: baseline; gap: 8px; font-size: 13px; border: 0; padding: 0; }
 .products .product-text { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+
+/* Public application release review, using the dashboard's existing theme tokens. */
+.release-review { display: grid; gap: 20px; min-width: 0; }
+.release-review .row { flex-wrap: wrap; }
+.release-review .card > .small, .release-review section > .small { margin-block: 10px; }
+.release-list { display: grid; gap: 8px; margin-block: 12px; }
+.release-row { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); min-width: 0; }
+.release-row.release-target { border-color: var(--accent); }
+.release-row summary { display: list-item; padding: 12px 16px; cursor: pointer; overflow-wrap: anywhere; }
+.release-row summary > span, .release-row summary > time { margin-inline-end: 16px; }
+.release-version { font-weight: 600; }
+.release-version .chip { margin-inline-start: 8px; }
+.release-row time, .release-title { color: var(--muted); }
+.release-body { padding: 0 16px 16px; display: grid; gap: 12px; }
+.release-notes { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; unicode-bidi: plaintext; }
+@media (max-width: 540px) {
+  .release-row summary > span, .release-row summary > time { display: block; margin-inline-end: 0; margin-block: 4px; }
+}

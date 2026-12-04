@@ -380,17 +380,46 @@ the spool, and **Room for** at last week's daily average (and **Per day**). **Ne
 connection: the hosts checked (`monitor.checkHosts`, none by default), with their history minute by
 minute, and each service a plugin reports, with how it answers. Its settings are under the list:
 the **Checks** switch (off: no hosts and no time server are asked), the hosts to check, how often,
-the time server, and **Automatically check for updates** (GitHub, at start and once a day).
-**Application releases** shows the last attempted and successful checks, freshness, errors and
-retry time. **Check now** is available to control users even with automatic checking off; it
-checks once without changing that setting. Concurrent requests share one check, and the button
-waits for the current check/cooldown. A failed check retains the known release with a **stale**
-sidebar badge; results also become stale after 24 hours. A successful check replaces the old
-result. No successful check yet means unknown, rather than up to date. Version comparison uses
-the declared binary version and does not identify official package provenance. **This computer** shows the system, cores, uptime and anything the
-platform can't measure.
+and the time server. Application release checking has its own setting on **Updates**.
+**This computer** shows the system, cores, uptime and anything the platform can't measure.
 
-When the app has a store, the page has two tabs, **Computer** (the above) and **Storage**.
+The page has **Computer**, **Updates**, and (when a store is available) **Storage** tabs.
+Network's application release link and the supported sidebar update badge open **Updates**.
+
+### Updates
+
+**Application updates** shows the declared running version, latest stable release, last
+attempted/successful checks, freshness, errors and retry time. **Check now** takes control
+access and works with **Automatically check for updates** off. The setting appears here once;
+network monitoring remains independent. Concurrent requests share one scan and respect the
+server's cooldown. A failed check keeps the known result and marks it stale; results also
+age after 24 hours. An unknown result does not mean up to date.
+
+**Review changes** shows published stable notes after the declared version through the
+selected latest release, in version order. **Changes across N stable versions** describes
+the notes, not a sequence of installations. Matching versions can show their published notes;
+ahead versions do not suggest downgrading. If the declared version is unparseable, the
+catalogue is browseable with **Version range unknown**. A version match does not establish
+that the running binary is an official package.
+
+Opening this view, expanding notes and **Show remaining releases** read the recorder's cache
+without contacting GitHub. **Complete scan** means every upstream page in the bounded scan
+succeeded; displayed-row counts and shortened notes are separate. Source titles and notes
+are shown as text with their original GitHub release links. Empty notes and truncation are
+explicit. Removed historical releases cannot be recovered from the current upstream list.
+
+The view pins one snapshot. If new information arrives, expanded rows keep their original
+context until **Reload cached view** selects the replacement. A replaced cursor or note
+request is reported rather than mixing snapshots. Reloading the cache does not trigger a
+network check. A server restart clears its cache. Listen users may review public cached
+notes but cannot trigger checks or change the automatic setting.
+
+Review lists only local version/OS/architecture facts already reported. Package provenance
+is **Not established** and local compatibility **Not assessed**; publisher notes do not
+prove which installed plugins, database or configuration are compatible. This view performs
+no local inventory, download, backup, migration or installation. Older native recorders
+without cached-review support keep their GitHub release links. Browser installations are
+updated by their hosting provider.
 
 ### Storage
 

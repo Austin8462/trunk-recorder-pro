@@ -378,6 +378,9 @@ pub enum ToClient {
     DecodeDetail { system: String, channels: Vec<Value>, sites: Vec<Value>, patches: Vec<Value> },
     MonitorEvent(Body),
     Subscribed { topics: Vec<String> },
+    /// Public cached application releases/notes, only to the requesting connection.
+    ReleaseHistoryResult(Body),
+    ReleaseNotesResult(Body),
     StatsResult(Body),
     RadioResult(Body),
     /// Answers `callsQuery`: a page of calls ([`CallsPage`]: its `error` when
@@ -857,6 +860,9 @@ pub enum Command {
     Interfaces,
     /// Ask for a stable application release now (coalesced and rate-limited).
     CheckUpdate,
+    /// Read the current complete application release snapshot. No network I/O.
+    ReleaseHistory { id: u64, snapshot_id: Option<String>, cursor: Option<String> },
+    ReleaseNotes { id: u64, snapshot_id: String, release_id: u64 },
     /// A store's list; `refresh` fetches it again now.
     Store { kind: StoreKind, #[serde(default)] refresh: bool },
     /// Install (or update) from a store, or from a GitHub release.
@@ -933,7 +939,7 @@ impl Command {
     /// would widen this: `SetTalkgroup(s)` and `SetUnitName(s)` carry theirs.)
     pub fn needs(&self) -> ApiAccess {
         match self {
-            Command::Subscribe { .. } | Command::StatsQuery(_) | Command::RadioQuery(_) | Command::CallsQuery { .. } | Command::Listen { .. } => ApiAccess::Listen,
+            Command::ReleaseHistory { .. } | Command::ReleaseNotes { .. } | Command::Subscribe { .. } | Command::StatsQuery(_) | Command::RadioQuery(_) | Command::CallsQuery { .. } | Command::Listen { .. } => ApiAccess::Listen,
             _ => ApiAccess::Control,
         }
     }
@@ -1081,7 +1087,7 @@ mod tests {
         let everyone = [
             "hello", "history", "units", "radios", "state", "config", "configSaved", "talkgroups", "talkgroupEdited", "unitNames", "unitNameEdited", "status", "voice", "unitEvent", "spectrum", "log", "concluded", "callDropped", "callFiles", "product",
             "unitAlias", "mdcUnits", "heard", "survey", "surveySpectrum", "licenseResult", "callSignResult", "sourceProfile", "devices", "dir", "trConfig", "error", "notice", "pluginActionResult", "stats", "host", "rfDetail",
-            "decodeDetail", "monitorEvent", "subscribed", "statsResult", "radioResult", "callsResult", "dataSummary", "iqCaptures", "iqCaptureReview", "iqRuleChecked", "dataDeleted", "dataCompacted", "tokenCreated", "quit",
+            "decodeDetail", "monitorEvent", "subscribed", "releaseHistoryResult", "releaseNotesResult", "statsResult", "radioResult", "callsResult", "dataSummary", "iqCaptures", "iqCaptureReview", "iqRuleChecked", "dataDeleted", "dataCompacted", "tokenCreated", "quit",
         ];
         let mut decided: Vec<&str> = control.iter().map(ToClient::kind).chain(everyone).collect();
         decided.sort();

@@ -609,6 +609,8 @@ function take(m: FromRecorder): void {
     }
     case "subscribed":
       break;
+    case "releaseHistoryResult":
+    case "releaseNotesResult":
     case "statsResult":
     case "radioResult":
     case "callsResult":
@@ -715,6 +717,18 @@ function ask<T extends FromRecorder>(msg: ToRecorder & { id: number }, waitMs = 
       if (pending.delete(msg.id)) resolve({ type: "error", message: "no answer" } as unknown as T);
     }, waitMs);
   });
+}
+
+export type ReleaseHistoryResult = Extract<FromRecorder, { type: "releaseHistoryResult" }>;
+export type ReleaseNotesResult = Extract<FromRecorder, { type: "releaseNotesResult" }>;
+type QueryError = { type: "error"; message: string };
+
+/** Read the process-local complete release snapshot; never starts discovery. */
+export function releaseHistory(snapshotId?: string, cursor?: string): Promise<ReleaseHistoryResult | QueryError> {
+  return ask<ReleaseHistoryResult | QueryError>({ type: "releaseHistory", id: nextId++, ...(snapshotId ? { snapshotId } : {}), ...(cursor ? { cursor } : {}) });
+}
+export function releaseNotes(snapshotId: string, releaseId: number): Promise<ReleaseNotesResult | QueryError> {
+  return ask<ReleaseNotesResult | QueryError>({ type: "releaseNotes", id: nextId++, snapshotId, releaseId });
 }
 
 export type StatsResult = Extract<FromRecorder, { type: "statsResult" }>;

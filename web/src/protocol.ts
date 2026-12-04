@@ -2311,6 +2311,37 @@ export interface ReleaseCheck {
   comparison: "newer" | "matching" | "ahead" | "unknown" | "noStable";
   error: { kind: "network" | "http" | "rateLimited" | "invalidResponse" | "incomplete" | "unavailable"; message: string } | null;
   retryAfter: number | null;
+  /** Presence advertises cached review support, even before a successful scan. */
+  history?: { snapshotId: string | null; releaseCount: number | null; stableVersionCount: number | null };
+}
+
+export interface ReleaseEntry {
+  id: number;
+  tag: string;
+  version: string;
+  url: string;
+  publishedAt: number;
+  title: string;
+  titleTruncated: boolean;
+  notesTruncated: boolean;
+}
+export type ReleaseReadError = "unavailable" | "snapshotChanged" | "invalidRequest";
+export interface ReleaseHistoryPage {
+  check: ReleaseCheck;
+  snapshotId: string;
+  scope: "intervening" | "matching" | "catalogue";
+  /** Counts for the displayed range, which may be smaller than check.history's entire scan. */
+  releaseCount: number;
+  stableVersionCount: number;
+  entries: ReleaseEntry[];
+  nextCursor: string | null;
+}
+export interface ReleaseNote {
+  snapshotId: string;
+  releaseId: number;
+  body: string;
+  notesTruncated: boolean;
+  url: string;
 }
 
 /** The computer, as last sampled (desktop app). Missing values are listed in `unavailable`. */
@@ -2938,6 +2969,8 @@ export type FromRecorder =
   /** Answers subscribe: what this connection now watches. */
   | { type: "subscribed"; topics: Topic[] }
   /** Answers statsQuery: `loading` while the history files are still being read. */
+  | { type: "releaseHistoryResult"; id: number; page: ReleaseHistoryPage | null; error: ReleaseReadError | null }
+  | { type: "releaseNotesResult"; id: number; note: ReleaseNote | null; error: ReleaseReadError | null }
   | { type: "statsResult"; id: number; from: number; to: number; loading: boolean; series: Record<string, SeriesData> }
   | ({ type: "radioResult" } & RadioResultBody)
   /** Answers callsQuery: newest first (by start, then path); `next`: more remain, ask again with it as the `cursor`; `error`: only the recent calls (the call store is off). */
@@ -3020,6 +3053,9 @@ export type ToRecorder =
   /** A store's list (the plugins' registry, or the interfaces'); `refresh` fetches it again now. */
   | { type: "store"; kind: StoreKind; refresh?: boolean }
   | { type: "checkUpdate" }
+  /** Cache-only public detail. A cursor requires the same snapshotId; no GitHub request. */
+  | { type: "releaseHistory"; id: number; snapshotId?: string; cursor?: string }
+  | { type: "releaseNotes"; id: number; snapshotId: string; releaseId: number }
   /** Install (or update) a plugin or interface from its store. A new interface is served at once on the next free port. */
   | { type: "install"; kind: StoreKind; id: string }
   /** Install from a GitHub release that isn't in the store (its latest, or `tag`); an interface may only listen until given control. */

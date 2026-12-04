@@ -6,12 +6,14 @@ export function releaseBadge(p: Pick<PlatformInfo, "releaseCheck" | "update"> | 
   const release = c ? (c.comparison === "newer" ? c.latestStable : null) : p?.update;
   if (!release) return null;
   const stale = c?.freshness === "stale";
-  return { version: release.version, url: release.url, stale, title: c?.error?.message ?? (stale ? "Last successful check is more than a day old." : "A newer stable release, on GitHub") };
+  return { version: release.version, url: c?.history ? "#/platform/updates" : release.url, local: !!c?.history, stale, title: c?.error?.message ?? (stale ? "Last successful check is more than a day old." : c?.history ? "Review application releases and notes" : "A newer stable release, on GitHub") };
 }
 
-export function UpdateBadge({ badge }: { badge: ReturnType<typeof releaseBadge> }) {
+export function UpdateBadge({ badge, onReview }: { badge: ReturnType<typeof releaseBadge>; onReview?: () => void }) {
   if (!badge) return null;
-  return <a className="badge update" href={badge.url} target="_blank" rel="noreferrer" title={badge.title}>
+  return <a className="badge update" href={badge.url} target={badge.local ? undefined : "_blank"} rel={badge.local ? undefined : "noreferrer"} title={badge.title} onClick={badge.local && onReview ? (e) => {
+    if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onReview(); }
+  } : undefined}>
     v{badge.version} available{badge.stale ? " · stale" : ""}
   </a>;
 }

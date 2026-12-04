@@ -51,3 +51,17 @@ test("release status: active checks and server cooldowns disable refresh; listen
   const never = check({ lastAttemptAt: null, lastSuccessAt: null, latestStable: null, freshness: "never", comparison: "unknown" });
   assert.match(text(renderToString(<ReleaseCheckDetails {...props} check={never} />)), /Not checked successfully.*Last attempted check: Never.*Last successful check: Never/);
 });
+
+
+test("capable native badge opens Updates; older checkers retain the external GitHub link", () => {
+  const rich = releaseBadge(platform(check({ history: { snapshotId: "one", releaseCount: 1, stableVersionCount: 1 } })))!;
+  assert.equal(rich.url, "#/platform/updates");
+  const html = renderToString(<UpdateBadge badge={rich} />);
+  assert.match(html, /href="#\/platform\/updates"/); assert.doesNotMatch(html, /target="_blank"/);
+  assert.equal(releaseBadge(platform(check()))!.url, stable.url);
+  let reviews = 0, prevented = 0;
+  const node = UpdateBadge({ badge: rich, onReview: () => reviews++ })!;
+  node.props.onClick({ button: 0, preventDefault: () => prevented++ });
+  node.props.onClick({ button: 0, ctrlKey: true, preventDefault: () => prevented++ });
+  assert.equal(reviews, 1); assert.equal(prevented, 1, "ordinary navigation uses the app router; modified clicks keep link behavior");
+});

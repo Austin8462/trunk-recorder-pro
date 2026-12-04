@@ -28,7 +28,7 @@ fn declared(direction: &str) -> BTreeSet<String> {
 }
 
 /// Check `msg` against its type's shape in `direction`: Err says each place it differs.
-fn check(direction: &str, msg: &Value) -> Result<(), String> {
+pub(crate) fn check(direction: &str, msg: &Value) -> Result<(), String> {
     let s = schema();
     let ty = msg["type"].as_str().ok_or_else(|| format!("a message with no type: {msg}"))?;
     let branches: Vec<Value> = s["definitions"][direction]["anyOf"].as_array().unwrap().iter().filter(|b| b["properties"]["type"]["const"] == ty).cloned().collect();
@@ -972,4 +972,11 @@ fn application_release_status_matches_the_schema() {
     assert!(validator.is_valid(&status), "{status}");
     check("ToRecorder", &json!({ "type": "checkUpdate" })).unwrap();
     assert_eq!(Command::parse(r#"{"type":"checkUpdate"}"#).unwrap().needs(), crate::config::ApiAccess::Control);
+}
+
+#[test]
+fn application_release_cached_read_shapes() {
+    let checker = crate::release_check::Checker::default();
+    check_all("FromRecorder", &[checker.history(1, None, None).to_value(), checker.notes(2, "old", 1).to_value()]);
+    check_all("ToRecorder", &[json!({ "type": "releaseHistory", "id": 1 }), json!({ "type": "releaseNotes", "id": 2, "snapshotId": "old", "releaseId": 1 })]);
 }

@@ -4629,6 +4629,84 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "releaseHistoryResult"
+            },
+            "id": {
+              "type": "number"
+            },
+            "page": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ReleaseHistoryPage"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "error": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ReleaseReadError"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "page",
+            "error"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "releaseNotesResult"
+            },
+            "id": {
+              "type": "number"
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ReleaseNote"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "error": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ReleaseReadError"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "note",
+            "error"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "statsResult"
             },
             "id": {
@@ -9023,6 +9101,36 @@
             "number",
             "null"
           ]
+        },
+        "history": {
+          "type": "object",
+          "properties": {
+            "snapshotId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "releaseCount": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "stableVersionCount": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "snapshotId",
+            "releaseCount",
+            "stableVersionCount"
+          ],
+          "additionalProperties": false,
+          "description": "Presence advertises cached review support, even before a successful scan."
         }
       },
       "required": [
@@ -9039,6 +9147,130 @@
       ],
       "additionalProperties": false,
       "description": "Process-local application discovery. A version match does not establish package provenance. Times are Unix seconds. `retryAfter` is the earliest allowed manual attempt, not a scheduled retry. Only a complete traversal replaces `latestStable`."
+    },
+    "ReleaseEntry": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "number"
+        },
+        "tag": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "publishedAt": {
+          "type": "number"
+        },
+        "title": {
+          "type": "string"
+        },
+        "titleTruncated": {
+          "type": "boolean"
+        },
+        "notesTruncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "tag",
+        "version",
+        "url",
+        "publishedAt",
+        "title",
+        "titleTruncated",
+        "notesTruncated"
+      ],
+      "additionalProperties": false
+    },
+    "ReleaseHistoryPage": {
+      "type": "object",
+      "properties": {
+        "check": {
+          "$ref": "#/definitions/ReleaseCheck"
+        },
+        "snapshotId": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "intervening",
+            "matching",
+            "catalogue"
+          ]
+        },
+        "releaseCount": {
+          "type": "number",
+          "description": "Counts for the displayed range, which may be smaller than check.history's entire scan."
+        },
+        "stableVersionCount": {
+          "type": "number"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ReleaseEntry"
+          }
+        },
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "check",
+        "snapshotId",
+        "scope",
+        "releaseCount",
+        "stableVersionCount",
+        "entries",
+        "nextCursor"
+      ],
+      "additionalProperties": false
+    },
+    "ReleaseNote": {
+      "type": "object",
+      "properties": {
+        "snapshotId": {
+          "type": "string"
+        },
+        "releaseId": {
+          "type": "number"
+        },
+        "body": {
+          "type": "string"
+        },
+        "notesTruncated": {
+          "type": "boolean"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshotId",
+        "releaseId",
+        "body",
+        "notesTruncated",
+        "url"
+      ],
+      "additionalProperties": false
+    },
+    "ReleaseReadError": {
+      "type": "string",
+      "enum": [
+        "unavailable",
+        "snapshotChanged",
+        "invalidRequest"
+      ]
     },
     "Route": {
       "type": "object",
@@ -12775,6 +13007,54 @@
           },
           "required": [
             "type"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "releaseHistory"
+            },
+            "id": {
+              "type": "number"
+            },
+            "snapshotId": {
+              "type": "string"
+            },
+            "cursor": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "releaseNotes"
+            },
+            "id": {
+              "type": "number"
+            },
+            "snapshotId": {
+              "type": "string"
+            },
+            "releaseId": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "snapshotId",
+            "releaseId"
           ],
           "additionalProperties": false
         },

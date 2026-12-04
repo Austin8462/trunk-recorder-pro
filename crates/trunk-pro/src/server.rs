@@ -2119,6 +2119,8 @@ async fn command(ctx: &Arc<Ctx>, cmd: Command, listen: &mut Option<Listen>, subs
         Command::ReadTrConfig { path } => tokio::task::spawn_blocking(move || tr_config(&path)).await.ok(),
         Command::ListDir { path } => tokio::task::spawn_blocking(move || dir(&path)).await.ok(),
         Command::Plugins => Some(plugins_list(ctx).await),
+        Command::ReleaseHistory { id, snapshot_id, cursor } => Some(ctx.release_check.history(id, snapshot_id.as_deref(), cursor.as_deref())),
+        Command::ReleaseNotes { id, snapshot_id, release_id } => Some(ctx.release_check.notes(id, &snapshot_id, release_id)),
         Command::CheckUpdate => Some(ToClient::Notice { message: ctx.release_check.request().message().into() }),
         Command::Store { kind, refresh } => {
             let ctx2 = ctx.clone();
@@ -3702,6 +3704,8 @@ mod tests {
             (r#"{"type":"interfaces"}"#, C),
             (r#"{"type":"store","kind":"plugin"}"#, C),
             (r#"{"type":"checkUpdate"}"#, C),
+            (r#"{"type":"releaseHistory","id":1}"#, L),
+            (r#"{"type":"releaseNotes","id":1,"snapshotId":"old","releaseId":1}"#, L),
             (r#"{"type":"install","kind":"plugin","id":"x"}"#, C),
             (r#"{"type":"addInterface","path":"/x"}"#, C),
             (r#"{"type":"removeInterface","id":"x"}"#, C),
@@ -3796,7 +3800,7 @@ mod tests {
             .await;
             assert_eq!(heard, Ok(true), "{who}: refused {refused:?}");
             assert_eq!(refused.iter().map(String::as_str).collect::<std::collections::BTreeSet<_>>(), want, "{who}: every command but looking, and no more");
-            for t in ["subscribed", "statsResult", "radioResult", "callsResult"] {
+            for t in ["subscribed", "statsResult", "radioResult", "callsResult", "releaseHistoryResult", "releaseNotesResult"] {
                 assert!(answered.contains(t), "{who}: {t} answered ({answered:?})");
             }
         }

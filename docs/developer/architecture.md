@@ -1992,7 +1992,13 @@ hub skips the oldest without notice.
 The native `checkUpdate` command takes control access and refreshes the shared application
 release checker without blocking the connection or monitor. Its status is additive in
 `host.platform.releaseCheck`; [Application release checks](../api/README.md#application-release-checks)
-defines freshness and failure behavior. It performs no installation.
+defines freshness and failure behavior. The same checker retains one bounded immutable
+successful catalogue; latest selection and catalogue commit under one mutex. Public
+`releaseHistory`/`releaseNotes` reads take listen access, are cache-only and go to the sender.
+The heartbeat advertises a small snapshot/count descriptor, not note bodies. A replaced
+snapshot is explicit; the page never appends it to an older list. No durable update journal,
+local inventory, plugin execution or installation is added. Platform Updates renders escaped
+source text, with separate scan/display/notes bounds.
 
 ### 14.4 Live audio frame
 
@@ -2100,7 +2106,7 @@ greeting. Secrets are 32 random bytes (`trp_` + hex), stored as SHA-256; `create
 | Log format | `trunk-app/src/log.rs`, `trunk-pro/src/logging.rs` |
 | Analysis tools (`trunk-pro tool` cc / voice / frames / p2 / snr / dmr / nxdn …) | `trunk-pro/src/tool.rs`, `toolkit.rs` (what they share), `snrtool.rs`, `dmrtool.rs`, `nxdntool.rs` |
 | Plugin host | `trunk-pro/src/plugins/` |
-| Application release discovery | `trunk-pro/src/release_check.rs` (strict stable selection, bounded pagination, check status and coalescing; CLI and monitor share it), `store.rs` (bounded HTTP transport) |
+| Application release discovery | `trunk-pro/src/release_check.rs` (strict stable selection, bounded catalogue/notes, coherent snapshots, cached reads, check status and coalescing; CLI and monitor share it), `store.rs` (bounded HTTP transport) |
 | Stores (plugins and interfaces) | `trunk-pro/src/store.rs`, `plugins/store.rs`, `interfaces/` |
 | Plugin protocol and SDK | `trunk-recorder-plugin/src/` |
 | Config in the UI, Trunk Recorder import | `web/src/config.ts`, `web/src/Setup.tsx`; the rules it applies are the recorder's, as WebAssembly: `trunk-web/src/rules.rs` → `web/src/rules.ts` |

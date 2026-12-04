@@ -1,4 +1,4 @@
-import { ReleaseCheckDetails } from "../ReleaseCheck.tsx";
+import { ReleaseUpdates } from "../ReleaseReview.tsx";
 // The computer the recorder runs on: CPU (all of it, and ours), memory and
 // its pressure, the disks the calls go to (and how long they'll last at
 // today's rate), the network (what the recorder reaches: the hosts it
@@ -6,13 +6,13 @@ import { ReleaseCheckDetails } from "../ReleaseCheck.tsx";
 // machine itself — container limits included. What this platform can't
 // tell is listed, greyed, with why.
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import type { ClockInfo, FolderRow, MonitorSettings, PlatformInfo, SeriesData } from "../protocol.ts";
-import { mayEdit, transport, updateConfig, useApp, useTopic, type StatsRange } from "../controller.ts";
+import { mayEdit, setView, updateConfig, useApp, useTopic, type StatsRange } from "../controller.ts";
 import { Card, Choice, Fig, Figs, HeatStrip, Info, LiveSpark, Meter, Ribbon, Stat, TimeSeries, type Level } from "../charts.tsx";
 import { ago, bytes, clockAt, dur, ms, num, pct } from "../fmt.ts";
 import { FOLDER_LABEL, METER_ZONES, PROBLEM_LIGHT, connections, connectionsSummary, folderWhy, platformHealth, problemsOf, total, useHistory, useRanges } from "./data.ts";
-import { Field, NumberInput, TextArea, TextInput, Toggle } from "../inputs.tsx";
+import { Field, NumberInput, TextArea, TextInput } from "../inputs.tsx";
 import { Switch } from "../SetupLayout.tsx";
 import { StorageView } from "./Storage.tsx";
 import { diskCounted } from "./counts.ts";
@@ -41,8 +41,33 @@ function FolderProblem({ f, label }: { f: FolderRow; label?: boolean }) {
 
 export function PlatformPage() {
   const s = useApp();
+  const part = s.path[0] ?? "computer";
+  const store = s.host?.platform.store;
+  const parts = (
+    <div className="listen-tabs platform-tabs" role="tablist" aria-label="Platform">
+      <button role="tab" aria-selected={part === "computer"} className={part === "computer" ? "on" : ""} onClick={() => setView("platform")}>
+        Computer
+      </button>
+      {store && <button role="tab" aria-selected={part === "storage"} className={part === "storage" ? "on" : ""} onClick={() => setView("platform", "storage")}>
+        Storage
+      </button>}
+      <button role="tab" aria-selected={part === "updates"} className={part === "updates" ? "on" : ""} onClick={() => setView("platform", "updates")}>Updates</button>
+    </div>
+  );
+  if (part === "updates") return <div className="page">{parts}<ReleaseUpdates /></div>;
+  if (store && part === "storage")
+    return (
+      <div className="page">
+        {parts}
+        <StorageView store={store} />
+      </div>
+    );
+  return <ComputerPage parts={parts} />;
+}
+
+function ComputerPage({ parts }: { parts: ReactNode }) {
+  const s = useApp();
   const [range, setRange] = useState<StatsRange>("24h");
-  const [part, setPart] = useState<"computer" | "storage">("computer");
   const ranges = useRanges();
   useTopic("platform");
   const hist = useHistory(["plat/cpu", "plat/proCpu", "plat/mem", "net/up", "net/rtt", "net/rx", "net/tx", "plat/temp", "clock/offsetMs"], range, 360);
@@ -71,24 +96,6 @@ export function PlatformPage() {
   const up = hist?.["net/up"];
   const upCells: (Level | null)[] = (up?.v ?? []).map((x, i) => (x === null ? null : (up!.lo[i] ?? x) >= 1 ? "ok" : x > 0 ? "warn" : "bad"));
   const downSteps = upCells.filter((c) => c === "warn" || c === "bad").length;
-  const store = p.store;
-  const parts = store && (
-    <div className="listen-tabs platform-tabs" role="tablist">
-      <button role="tab" aria-selected={part === "computer"} className={part === "computer" ? "on" : ""} onClick={() => setPart("computer")}>
-        Computer
-      </button>
-      <button role="tab" aria-selected={part === "storage"} className={part === "storage" ? "on" : ""} onClick={() => setPart("storage")}>
-        Storage
-      </button>
-    </div>
-  );
-  if (store && part === "storage")
-    return (
-      <div className="page">
-        {parts}
-        <StorageView store={store} />
-      </div>
-    );
   return (
     <div className="page">
       {parts}
@@ -293,8 +300,7 @@ export function PlatformPage() {
         )}
         {v["net/dns"] !== undefined && <Figs inline items={[{ k: "Name lookup", v: num(v["net/dns"], 0), u: "ms" }]} />}
         {s.config?.monitor && mayEdit() && <NetworkSettings m={s.config.monitor} />}
-        {p.releaseCheck && <ReleaseCheckDetails check={p.releaseCheck} automatic={s.config?.monitor?.checkUpdates ?? false}
-          nowS={s.host?.t ?? 0} canRefresh={mayEdit()} onRefresh={() => transport.send({ type: "checkUpdate" })} />}
+        <p className="small"><a href="#/platform/updates" onClick={(e) => { e.preventDefault(); setView("platform", "updates"); }}>Application release checks → Updates</a></p>
       </Card>
       <ClockCard c={p.clock} offsets={hist?.["clock/offsetMs"] ?? null} osMissing={missing("clockSynced")} checksOff={!checks} />
       <Card title="This computer">
@@ -329,7 +335,7 @@ export function PlatformPage() {
 /** A host the checks can connect to: `name:port`, `1.2.3.4:port` or `[v6]:port`. */
 const HOST_PORT = /^(\[[0-9a-fA-F:.]+\]|[^\s:/[\]]+):\d{1,5}$/;
 
-/** What the recorder itself sends: hosts to check, how often, the time server, and the daily look for a newer release. Each applies at once. */
+/** What the recorder itself sends: hosts to check, how often, the time server. Each applies at once. */
 function NetworkSettings({ m }: { m: MonitorSettings }) {
   const bad = m.checkHosts.filter((h) => !HOST_PORT.test(h));
   const set = (f: (x: MonitorSettings) => void) => updateConfig((c) => void (c.monitor && f(c.monitor)));
@@ -364,13 +370,7 @@ function NetworkSettings({ m }: { m: MonitorSettings }) {
       >
         <TextInput className="mono" value={m.timeServer} placeholder="pool.ntp.org" onChange={(t) => set((x) => void (x.timeServer = t))} />
       </Field>
-      <Toggle
-        label="Automatically check for updates"
-        hint="GitHub, once a day"
-        info="Checks application releases on GitHub; a newer stable release appears in the sidebar."
-        checked={m.checkUpdates}
-        onChange={(v) => set((x) => void (x.checkUpdates = v))}
-      />
+
     </div>
   );
 }

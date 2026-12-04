@@ -20,6 +20,7 @@ import { RfPage } from "./dash/Rf.tsx";
 import { DecodePage } from "./dash/Decode.tsx";
 import { RadioPage } from "./dash/Radio.tsx";
 import { PluginHealthPage } from "./dash/PluginHealth.tsx";
+import { ReleaseUpdates } from "./ReleaseReview.tsx";
 import { PlatformPage } from "./dash/Platform.tsx";
 import { useWakeLock } from "./web/wakeLock.ts";
 
@@ -104,7 +105,7 @@ function Page({ view }: { view: View }) {
     case "interfaces":
       return can("interfaces") ? <InterfacesPage /> : null;
     case "platform":
-      return can("host") ? <PlatformPage /> : null;
+      return can("host") ? <PlatformPage /> : s.path[0] === "updates" ? <ReleaseUpdates /> : null;
     case "setup":
       return <Setup />;
   }
@@ -138,7 +139,7 @@ export function App() {
   // The lights: recomputed with what they depend on, a few times a second at most.
   const health = useSelect((x) => pageHealth(x), (a, b) => Object.keys(a).every((k) => a[k].level === b[k].level && a[k].why === b[k].why));
   // Version, URL and freshness can change independently.
-  const update = useSelect((x) => releaseBadge(x.host?.platform), (a, b) => a?.version === b?.version && a?.url === b?.url && a?.stale === b?.stale && a?.title === b?.title);
+  const update = useSelect((x) => releaseBadge(x.host?.platform), (a, b) => a?.version === b?.version && a?.url === b?.url && a?.stale === b?.stale && a?.local === b?.local && a?.title === b?.title);
   const running = isRecording(s.phase);
   // The browser build records in this tab: keep the screen (and so the tab) awake.
   useWakeLock(!!web && running);
@@ -176,7 +177,7 @@ export function App() {
             <b>Trunk Recorder Pro</b>
             <span className="muted small">
               {s.version ? `v${s.version}` : ""}
-              <UpdateBadge badge={update} />
+              <UpdateBadge badge={update} onReview={() => setView("platform", "updates")} />
             </span>
           </div>
         </div>

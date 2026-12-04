@@ -1353,3 +1353,53 @@ retain their daily cadence. `retryAfter` is the earliest allowed manual request,
 scheduled retry. Error kinds are `network`, `http`, `rateLimited`, `invalidResponse`,
 `incomplete`, `unavailable`; messages omit raw remote bodies and transport details.
 Application checking is independent of plugin/interface registry, download and installation policy.
+
+
+### Cached release history and notes
+
+Native `releaseCheck.history` advertises review support even before a success:
+`{ snapshotId, releaseCount, stableVersionCount }`, initially all null. Counts cover the
+entire successful eligible stable catalogue, with repeated release IDs removed and equal
+SemVer precedence counted once. A successful scan commits catalogue, latest, timestamps and
+an opaque process-local snapshot ID together. Successful empty scans clear the old catalogue;
+failed scans retain it. No catalogue or operation journal is persisted.
+
+Public cache reads take listen access and reply only to the sender:
+
+```json
+{ "type": "releaseHistory", "id": 1 }
+{ "type": "releaseHistory", "id": 2, "snapshotId": "opaque", "cursor": "opaque.20" }
+{ "type": "releaseNotes", "id": 3, "snapshotId": "opaque", "releaseId": 123 }
+```
+
+`releaseHistoryResult { id, page, error }` returns `ReleaseHistoryPage`: snapshot ID,
+coherent check status, scope, range counts, metadata entries and nullable `nextCursor`.
+`scope: intervening` selects `(declared version, latest stable]`, `matching` selects
+published entries at the matching precedence, and `catalogue` browses stable entries when
+the version is unknown or ahead. Rows ascend by strict SemVer precedence then release ID,
+independent of dates. Distinct versions and published entries can have different counts.
+The latest tie remains the greatest release ID. The running tag need not still exist.
+
+`releaseNotesResult { id, note, error }` returns `ReleaseNote`: snapshot ID, release ID,
+bounded source `body`, `notesTruncated` and validated source URL. Metadata includes title,
+`titleTruncated`, original tag and publication time. Render bodies as escaped plain text,
+never executable HTML or automatically fetched images. Empty bodies mean no notes published.
+
+Errors are `unavailable` (no successful snapshot), `snapshotChanged` (requested ID replaced)
+or `invalidRequest` (invalid cursor/release ID); page/note is then null. A cursor requires
+its exact snapshot ID and range. A client must never append a different snapshot or treat
+an error as the end of history. A client may keep its already received old view with its
+original check time and explicitly reload the replacement. IDs/cursors are coherence
+identities, not authorization tokens or installation plans.
+
+Reads never start a GitHub request or alter attempt/success/cooldown timestamps. Only
+control-only `checkUpdate` triggers manual discovery. Metadata pages contain at most 20
+rows and 128 KiB encoded JSON; a page may contain fewer rows to fit. Cached note bodies
+are at most 64 KiB UTF-8, with a valid-boundary truncation flag; encoded note replies are
+at most 512 KiB. Titles are bounded to 1 KiB UTF-8 and marked when shortened; invalid
+oversized tag/page metadata fails the scan explicitly. The complete-scan budgets above
+are retained, with at most 1,000 eligible entries. Pagination retains the existing HTTPS GitHub release-API next-link validation, including
+GitHub's canonical numeric repository paths. Display pagination and note shortening do not make a successful scan
+partial, and a complete scan cannot recover deleted releases or guarantee a transactional
+upstream view. Older recorders without the history descriptor keep the GitHub fallback;
+browser recorders do not support these native commands.

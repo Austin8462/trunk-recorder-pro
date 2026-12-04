@@ -37,8 +37,36 @@ fn failure(kind: &'static str, message: &'static str) -> Failure {
     Failure { kind, message, wait: Duration::ZERO }
 }
 
+const NOTES_BYTES: usize = 64 << 10;
+const HISTORY_BYTES: usize = 128 << 10;
+const NOTES_RESPONSE_BYTES: usize = 512 << 10;
+const PAGE_ENTRIES: usize = 20;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReleaseEntry {
+    #[serde(flatten)]
+    release: StableRelease,
+    title: String,
+    title_truncated: bool,
+    notes_truncated: bool,
+}
+
+#[derive(Clone)]
+struct Record { entry: ReleaseEntry, version: Version, notes: String }
+struct Catalog { id: String, records: Vec<Record>, latest: Option<StableRelease>, versions: usize }
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryStatus {
+    snapshot_id: Option<String>,
+    release_count: Option<usize>,
+    stable_version_count: Option<usize>,
+}
+
 struct Discovery {
     latest: Option<StableRelease>,
+    records: Vec<Record>,
     wait: Duration,
 }
 
@@ -67,6 +95,7 @@ pub struct Status {
     pub comparison: &'static str,
     pub error: Option<Failure>,
     pub retry_after: Option<f64>,
+    pub history: HistoryStatus,
 }
 
 #[derive(Default)]
@@ -76,7 +105,8 @@ struct State {
     checking: bool,
     attempt: Option<Moment>,
     success: Option<Moment>,
-    latest: Option<StableRelease>,
+    catalog: Option<Arc<Catalog>>,
+    generation: u64,
     error: Option<Failure>,
     not_before: Option<Instant>,
     rate_failures: u32,
@@ -84,6 +114,7 @@ struct State {
 
 pub struct Checker {
     running: String,
+    instance: String,
     state: Mutex<State>,
     clock: Arc<Clock>,
     fetch: Arc<Fetch>,
@@ -107,7 +138,12 @@ impl Default for Checker {
 
 impl Checker {
     fn new(running: &str, clock: Arc<Clock>, fetch: Arc<Fetch>) -> Self {
-        Self { running: running.into(), state: Mutex::new(State::default()), clock, fetch }
+        static INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Identity only, never an authorization token. Distinct across checkers/restarts.
+        let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let instance = format!("{epoch:x}-{}-{n}", std::process::id());
+        Self { running: running.into(), instance, state: Mutex::new(State::default()), clock, fetch }
     }
 
     /// The monitor schedules, but never performs network I/O on its tick.
@@ -157,7 +193,9 @@ impl Checker {
         let wait = match result {
             Ok(found) => {
                 s.success = Some(at);
-                s.latest = found.latest;
+                s.generation += 1;
+                s.catalog = Some(Arc::new(Catalog { id: format!("{}-{}", self.instance, s.generation),
+                    versions: version_count(found.records.iter()), records: found.records, latest: found.latest }));
                 s.error = None;
                 s.rate_failures = 0;
                 found.wait
@@ -181,6 +219,11 @@ impl Checker {
     pub fn status(&self) -> Status {
         let at = (self.clock)();
         let s = self.state.lock().unwrap();
+        self.status_at(&s, at)
+    }
+
+    fn status_at(&self, s: &State, at: Moment) -> Status {
+        let latest = s.catalog.as_ref().and_then(|c| c.latest.clone());
         let freshness = match s.success {
             None => "never",
             Some(t) if s.error.is_some() || at.mono.saturating_duration_since(t.mono) >= DAY => "stale",
@@ -189,10 +232,64 @@ impl Checker {
         Status {
             running_version: self.running.clone(), running_prerelease: version(&self.running).map(|v| !v.pre.is_empty()), checking: s.checking,
             last_attempt_at: s.attempt.map(|t| t.unix), last_success_at: s.success.map(|t| t.unix),
-            freshness, latest_stable: s.latest.clone(),
-            comparison: comparison(&self.running, s.latest.as_ref(), s.success.is_some()), error: s.error.clone(),
+            freshness, comparison: comparison(&self.running, latest.as_ref(), s.success.is_some()), latest_stable: latest, error: s.error.clone(),
             retry_after: s.not_before.filter(|t| *t > at.mono).map(|t| at.unix + t.duration_since(at.mono).as_secs_f64()),
+            history: HistoryStatus { snapshot_id: s.catalog.as_ref().map(|c| c.id.clone()),
+                release_count: s.catalog.as_ref().map(|c| c.records.len()), stable_version_count: s.catalog.as_ref().map(|c| c.versions) },
         }
+    }
+
+    /// Cached public data only: neither read starts a worker or changes check times.
+    pub fn history(&self, id: u64, snapshot: Option<&str>, cursor: Option<&str>) -> trunk_app::protocol::ToClient {
+        use serde_json::json;
+        use trunk_app::protocol::{body, ToClient};
+        let s = self.state.lock().unwrap();
+        let error = |reason| ToClient::ReleaseHistoryResult(body(json!({ "id": id, "page": null, "error": reason })));
+        let Some(c) = &s.catalog else { return error("unavailable"); };
+        if snapshot.is_some_and(|v| v != c.id) { return error("snapshotChanged"); }
+        let check = self.status_at(&s, (self.clock)());
+        let have = version(&self.running);
+        let scope = match check.comparison { "newer" => "intervening", "matching" => "matching", _ => "catalogue" };
+        let rows: Vec<_> = c.records.iter().filter(|r| match (scope, &have) {
+            ("intervening", Some(v)) => r.version.cmp_precedence(v).is_gt(),
+            ("matching", Some(v)) => r.version.cmp_precedence(v).is_eq(),
+            _ => true,
+        }).collect();
+        let start = match cursor {
+            None => 0,
+            Some(v) => {
+                let offset = v.strip_prefix(&format!("{}.", c.id)).and_then(|v| v.parse::<usize>().ok());
+                let Some(n) = offset.filter(|n| *n > 0 && *n < rows.len() && v == format!("{}.{n}", c.id) && snapshot.is_some()) else { return error("invalidRequest"); };
+                n
+            }
+        };
+        let mut end = (start + PAGE_ENTRIES).min(rows.len());
+        loop {
+            let next = (end < rows.len()).then(|| format!("{}.{end}", c.id));
+            let entries: Vec<_> = rows[start..end].iter().map(|r| &r.entry).collect();
+            let result = ToClient::ReleaseHistoryResult(body(json!({ "id": id, "error": null, "page": {
+                "check": check, "snapshotId": c.id, "scope": scope, "releaseCount": rows.len(),
+                "stableVersionCount": version_count(rows.iter().copied()), "entries": entries, "nextCursor": next,
+            } })));
+            if result.to_json().len() <= HISTORY_BYTES { return result; }
+            if end <= start + 1 { return error("invalidRequest"); }
+            end -= 1;
+        }
+    }
+
+    pub fn notes(&self, id: u64, snapshot: &str, release: u64) -> trunk_app::protocol::ToClient {
+        use serde_json::json;
+        use trunk_app::protocol::{body, ToClient};
+        let s = self.state.lock().unwrap();
+        let error = |reason| ToClient::ReleaseNotesResult(body(json!({ "id": id, "note": null, "error": reason })));
+        let Some(c) = &s.catalog else { return error("unavailable"); };
+        if snapshot != c.id { return error("snapshotChanged"); }
+        let Some(r) = c.records.iter().find(|r| r.entry.release.id == release) else { return error("invalidRequest"); };
+        let result = ToClient::ReleaseNotesResult(body(json!({ "id": id, "error": null, "note": {
+            "snapshotId": c.id, "releaseId": release, "body": r.notes, "notesTruncated": r.entry.notes_truncated, "url": r.entry.release.url,
+        } })));
+        if result.to_json().len() > NOTES_RESPONSE_BYTES { return error("invalidRequest"); }
+        result
     }
 
     /// Standalone CLI: no recorder, config files, sockets or persistent cache.
@@ -218,6 +315,7 @@ fn comparison(running: &str, latest: Option<&StableRelease>, checked: bool) -> &
 #[derive(Deserialize)]
 struct Release {
     id: u64, tag_name: String, html_url: String, draft: bool, prerelease: bool, published_at: Option<String>,
+    name: Option<String>, body: Option<String>,
 }
 
 fn discover() -> Result<Discovery, Failure> {
@@ -229,7 +327,8 @@ fn discover_with(get: &dyn Fn(&str, u64, Duration) -> Result<HttpResponse, Strin
     let mut url = API.to_string();
     let mut seen = BTreeSet::new();
     let mut bytes = 0usize;
-    let mut latest: Option<(Version, StableRelease)> = None;
+    let mut records: Vec<Record> = Vec::new();
+    let mut ids = BTreeSet::new();
     let mut wait = Duration::ZERO;
     let result = (|| {
         for _ in 0..limits.pages {
@@ -259,18 +358,23 @@ fn discover_with(get: &dyn Fn(&str, u64, Duration) -> Result<HttpResponse, Strin
                 let Some(v) = version(&r.tag_name).filter(|v| v.pre.is_empty()) else { continue; };
                 let published = r.published_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
                     .ok_or_else(|| failure("invalidResponse", "A published release has no valid publication time."))?;
-                if !r.html_url.starts_with("https://github.com/TrunkRecorder/trunk-recorder-pro/releases/tag/") {
-                    return Err(failure("invalidResponse", "A release page does not belong to the application repository."));
+                let page = r.html_url.parse::<ureq::http::Uri>().ok();
+                if r.id > 9_007_199_254_740_991 || r.tag_name.len() > 512 || r.html_url.len() > 2048 || !r.html_url.starts_with("https://github.com/TrunkRecorder/trunk-recorder-pro/releases/tag/") ||
+                    !page.is_some_and(|p| p.authority().is_some_and(|a| a.as_str() == "github.com") && p.path().len() > "/TrunkRecorder/trunk-recorder-pro/releases/tag/".len()) {
+                    return Err(failure("invalidResponse", "A release has invalid identity or page metadata."));
                 }
-                let better = latest.as_ref().is_none_or(|(best, item)| v.cmp_precedence(best).is_gt() || v.cmp_precedence(best).is_eq() && r.id > item.id);
-                if better {
-                    latest = Some((v.clone(), StableRelease { id: r.id, tag: r.tag_name, version: v.to_string(), url: r.html_url, published_at: published.timestamp() as f64 }));
-                }
+                if !ids.insert(r.id) { continue; }
+                if records.len() == 1000 { return Err(failure("incomplete", "The release catalogue exceeded its entry limit.")); }
+                let (title, title_truncated) = bounded_text(r.name.unwrap_or_default(), 1024);
+                let (notes, notes_truncated) = bounded_text(r.body.unwrap_or_default(), NOTES_BYTES);
+                records.push(Record { entry: ReleaseEntry { release: StableRelease { id: r.id, tag: r.tag_name, version: v.to_string(), url: r.html_url, published_at: published.timestamp() as f64 },
+                    title, title_truncated, notes_truncated }, version: v, notes });
             }
             match next_page(r.headers.get("link").map(String::as_str))? {
                 None => {
                     if elapsed() >= limits.deadline { return Err(failure("incomplete", "The release check exceeded its time limit.")); }
-                    return Ok(Discovery { latest: latest.map(|(_, r)| r), wait });
+                    records.sort_by(|a, b| a.version.cmp_precedence(&b.version).then(a.entry.release.id.cmp(&b.entry.release.id)));
+                    return Ok(Discovery { latest: records.last().map(|r| r.entry.release.clone()), records, wait });
                 }
                 Some(next) => url = next,
             }
@@ -278,6 +382,22 @@ fn discover_with(get: &dyn Fn(&str, u64, Duration) -> Result<HttpResponse, Strin
         Err(failure("incomplete", "The release list has more pages than this check allows; the result is incomplete."))
     })();
     result.map_err(|mut e: Failure| { e.wait = e.wait.max(wait); e })
+}
+
+fn bounded_text(mut text: String, limit: usize) -> (String, bool) {
+    let shortened = text.len() > limit;
+    if shortened {
+        let mut end = limit;
+        while !text.is_char_boundary(end) { end -= 1; }
+        text.truncate(end);
+    }
+    (text, shortened)
+}
+
+fn version_count<'a>(rows: impl Iterator<Item = &'a Record>) -> usize {
+    let mut versions = BTreeSet::new();
+    for r in rows { versions.insert((r.version.major, r.version.minor, r.version.patch)); }
+    versions.len()
 }
 
 fn next_page(link: Option<&str>) -> Result<Option<String>, Failure> {
@@ -456,7 +576,7 @@ mod tests {
         (Arc::new(Checker::new("0.5.3", clock, fetch)), elapsed, wall)
     }
     fn start(c: &Checker) -> Request { c.begin(&mut c.state.lock().unwrap(), (c.clock)()) }
-    fn found(tag: &str) -> Result<Discovery, Failure> { Ok(Discovery { latest: Some(stable(tag)), wait: Duration::ZERO }) }
+    fn found(tag: &str) -> Result<Discovery, Failure> { scan(vec![response(vec![release(tag, 1)], None)]) }
     fn settled(c: &Checker) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while c.status().checking { assert!(Instant::now() < deadline, "worker did not finish"); std::thread::yield_now(); }
@@ -480,7 +600,7 @@ mod tests {
         wall.store(999999999, Ordering::SeqCst); assert_eq!(c.status().freshness, "fresh", "wall jumps do not age results");
         elapsed.store(180 + DAY.as_secs(), Ordering::SeqCst); wall.store(1, Ordering::SeqCst);
         assert_eq!(c.status().freshness, "stale", "a backwards clock cannot keep a result fresh");
-        start(&c); c.finish(Ok(Discovery { latest: None, wait: Duration::ZERO }));
+        start(&c); c.finish(Ok(Discovery { latest: None, records: vec![], wait: Duration::ZERO }));
         assert!(c.status().latest_stable.is_none()); assert_eq!(c.status().comparison, "noStable");
     }
 
@@ -528,6 +648,112 @@ mod tests {
         assert_eq!(json["runningVersion"], "0.5.3"); assert_eq!(json["comparison"], "newer"); assert_eq!(json["freshness"], "fresh");
         let text = cli_output(&s, false); assert!(text.contains("newer stable")); assert!(text.contains("does not establish official package provenance"));
         assert_eq!(crate::Args::parse(&["check".into(), "--json".into()]).positional, ["check"]);
+    }
+
+    #[test]
+    fn cached_catalogue_orders_versions_deduplicates_ids_and_counts_precedence() {
+        let next = "https://api.github.com/repos/TrunkRecorder/trunk-recorder-pro/releases?page=2";
+        let mut oldest = release("0.5.4", 4); oldest["published_at"] = json!("2026-12-01T00:00:00Z");
+        let pages = vec![response(vec![release("0.6.2+one", 62), release("0.1.0", 1), oldest], Some(next)),
+            response(vec![release("0.6.2+two", 63), release("0.6.2+one", 62), release("0.6.0", 60)], None)];
+        let (c, _, _) = checker(Arc::new(|| panic!("cached reads must not fetch")));
+        start(&c); c.finish(scan(pages));
+        let before = serde_json::to_value(c.status()).unwrap();
+        let reply = c.history(1, None, None).to_value();
+        crate::protocol_tests::check("FromRecorder", &reply).unwrap();
+        let page = reply["page"].clone();
+        assert_eq!(page["scope"], "intervening");
+        assert_eq!(page["check"]["latestStable"]["id"], 63);
+        assert_eq!(page["check"]["history"]["releaseCount"], 5);
+        assert_eq!(page["check"]["history"]["stableVersionCount"], 4);
+        assert_eq!(page["releaseCount"], 4); assert_eq!(page["stableVersionCount"], 3);
+        let ids: Vec<_> = page["entries"].as_array().unwrap().iter().map(|x| x["id"].as_u64().unwrap()).collect();
+        assert_eq!(ids, [4, 60, 62, 63], "SemVer order, independent of dates, missing running tag and build metadata");
+        let snapshot = page["snapshotId"].as_str().unwrap();
+        std::thread::scope(|scope| { for _ in 0..8 { let c = &c; scope.spawn(move || {
+            assert_eq!(c.history(2, Some(snapshot), None).to_value()["page"]["snapshotId"], snapshot);
+            assert_eq!(c.notes(3, snapshot, 63).to_value()["note"]["body"], "");
+        }); } });
+        assert_eq!(serde_json::to_value(c.status()).unwrap(), before, "cache reads don't alter attempts, success, cooldown or freshness");
+        let canonical = "https://api.github.com/repositories/1395133400/releases?per_page=100&page=2";
+        assert_eq!(next_page(Some(&format!("<{canonical}>; rel=next"))).unwrap().as_deref(), Some(canonical));
+        assert_eq!(scan(vec![response(vec![release("1.0.0", 1)], Some(canonical)), response(vec![release("2.0.0", 2)], None)]).unwrap().latest.unwrap().version, "2.0.0");
+    }
+
+    #[test]
+    fn snapshots_page_coherently_and_retain_old_success_after_failure() {
+        let (c, _, _) = checker(Arc::new(|| panic!("unexpected fetch")));
+        assert_eq!(c.history(0, None, None).to_value()["error"], "unavailable");
+        let items = (0..45).map(|i| release(&format!("1.0.{i}"), i + 1)).collect();
+        start(&c); c.finish(scan(vec![response(items, None)]));
+        let first = c.history(1, None, None).to_value()["page"].clone();
+        let snapshot = first["snapshotId"].as_str().unwrap();
+        let cursor = first["nextCursor"].as_str().unwrap();
+        assert_eq!(first["entries"].as_array().unwrap().len(), 20);
+        assert_eq!(c.history(2, Some(snapshot), Some(cursor)).to_value()["page"]["entries"].as_array().unwrap().len(), 20);
+        assert_eq!(c.history(2, None, Some(cursor)).to_value()["error"], "invalidRequest");
+        for bad in ["bad".to_string(), format!("{snapshot}.0"), format!("{snapshot}.45"), format!("{snapshot}.020")] {
+            assert_eq!(c.history(2, Some(snapshot), Some(&bad)).to_value()["error"], "invalidRequest");
+        }
+        assert_eq!(c.notes(3, snapshot, 999).to_value()["error"], "invalidRequest");
+        let success = c.status().last_success_at;
+        c.finish(Err(failure("incomplete", "Later page failed")));
+        assert_eq!(c.status().last_success_at, success);
+        assert_eq!(c.history(4, Some(snapshot), Some(cursor)).to_value()["page"]["check"]["freshness"], "stale");
+        c.finish(found("2.0.0"));
+        assert_eq!(c.history(5, Some(snapshot), Some(cursor)).to_value()["error"], "snapshotChanged");
+        assert_eq!(c.notes(6, snapshot, 1).to_value()["error"], "snapshotChanged");
+        let (other, _, _) = checker(Arc::new(|| found("2.0.0"))); other.once();
+        assert_eq!(other.notes(7, snapshot, 1).to_value()["error"], "snapshotChanged", "server restart/checker has a separate identity");
+        c.finish(scan(vec![response(vec![], None)]));
+        let empty = c.history(8, None, None).to_value();
+        assert_eq!(empty["page"]["releaseCount"], 0); assert_eq!(empty["page"]["check"]["comparison"], "noStable");
+    }
+
+    #[test]
+    fn unicode_notes_and_json_escaping_obey_wire_budgets_without_reducing_scan_coverage() {
+        let (c, _, _) = checker(Arc::new(|| panic!("unexpected fetch")));
+        let mut unicode = release("1.0.0", 1); unicode["body"] = json!(format!("{}😀tail", "x".repeat(NOTES_BYTES - 1)));
+        let mut escaped = release("1.0.1", 2); escaped["body"] = json!("\u{1}".repeat(NOTES_BYTES + 1));
+        escaped["name"] = json!("\u{1}".repeat(2048));
+        let mut items = vec![unicode, escaped];
+        items.extend((2..100).map(|i| release(&format!("1.0.{i}"), i + 1)));
+        c.finish(scan(vec![response(items, None)]));
+        let h = c.history(u64::MAX, None, None); assert!(h.to_json().len() <= HISTORY_BYTES);
+        let value = h.to_value(); let snapshot = value["page"]["snapshotId"].as_str().unwrap();
+        let u = c.notes(1, snapshot, 1).to_value();
+        crate::protocol_tests::check("FromRecorder", &u).unwrap();
+        assert_eq!(u["note"]["body"].as_str().unwrap().len(), NOTES_BYTES - 1);
+        assert_eq!(u["note"]["notesTruncated"], true);
+        let n = c.notes(u64::MAX, snapshot, 2); assert!(n.to_json().len() <= NOTES_RESPONSE_BYTES);
+        assert_eq!(n.to_value()["note"]["body"].as_str().unwrap().len(), NOTES_BYTES);
+        assert_eq!(value["page"]["entries"][1]["titleTruncated"], true);
+        assert_eq!(value["page"]["check"]["history"]["releaseCount"], 100);
+        let crowded = (0..25).map(|i| {
+            let mut r = release(&format!("1.0.{i}+{}", "a".repeat(450)), i + 1);
+            r["name"] = json!("\u{1}".repeat(1024)); r
+        }).collect();
+        c.finish(scan(vec![response(crowded, None)]));
+        let compact = c.history(1, None, None);
+        assert!(compact.to_json().len() <= HISTORY_BYTES);
+        assert!(compact.to_value()["page"]["entries"].as_array().unwrap().len() < 20, "encoded budget reduces only the display page");
+        assert_eq!(compact.to_value()["page"]["check"]["history"]["releaseCount"], 25);
+        let mut huge = release(&format!("1.0.0+{}", "a".repeat(520)), 1);
+        assert_eq!(scan(vec![response(vec![huge.clone()], None)]).err().unwrap().kind, "invalidResponse");
+        huge["tag_name"] = json!("1.0.0"); huge["body"] = json!({"bad":true});
+        assert_eq!(scan(vec![response(vec![huge], None)]).err().unwrap().kind, "invalidResponse");
+        let mut too_many = (0..1001).map(|i| release("1.0.0", i)).collect::<Vec<_>>();
+        assert_eq!(scan(vec![response(std::mem::take(&mut too_many), None)]).err().unwrap().kind, "incomplete");
+    }
+
+    #[test]
+    fn matching_ahead_and_unknown_versions_have_truthful_review_ranges() {
+        for (running, scope, count) in [("1.0.0+local", "matching", 2), ("2.0.0-dev.1", "catalogue", 3), ("unknown", "catalogue", 3)] {
+            let c = Checker::new(running, Arc::new(now), Arc::new(|| panic!("unexpected fetch")));
+            c.finish(scan(vec![response(vec![release("0.9.0", 1), release("v1.0.0", 2), release("1.0.0+publisher", 3)], None)]));
+            let h = c.history(1, None, None).to_value();
+            assert_eq!(h["page"]["scope"], scope); assert_eq!(h["page"]["releaseCount"], count);
+        }
     }
 
     /// Optional real-network coverage, never required by the offline suite.

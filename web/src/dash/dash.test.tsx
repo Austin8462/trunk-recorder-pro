@@ -521,11 +521,12 @@ test("Platform: the Network card's Checks switch turns the hosts checked and the
   assert.match(page, /Offset, measured — not asked: checks off/);
 });
 
-test("Platform: the daily look for a newer release is on by default, switched on the Network card", () => {
+test("Platform: Network links to the Updates view without duplicating its setting", () => {
   setView("platform");
   host({ os: synced });
   assert.equal(snapshot().config!.monitor!.checkUpdates, true);
-  assert.match(text(renderToString(<PlatformPage />)), /Automatically check for updates.*GitHub, once a day/);
+  assert.match(renderToString(<PlatformPage />), /href="#\/platform\/updates"/);
+  assert.doesNotMatch(text(renderToString(<PlatformPage />)), /Automatically check for updates/);
 });
 
 test("Platform: the connections are the hosts checked and the plugins' services; none checked by default (#148)", () => {
@@ -1012,7 +1013,7 @@ test("History spans: a week from memory or files; further as the store keeps the
 
 
 test("Platform: release status retains stale results and manual checking while automatic checks are off", () => {
-  twoSites(); setView("platform"); host({ os: synced });
+  twoSites(); transport.onConnection(true); setView("platform", "updates"); host({ os: synced });
   const c = snapshot().config!; c.monitor!.checkUpdates = false;
   transport.onMessage({ type: "config", config: c, version: 2 });
   const h = snapshot().host!;
@@ -1024,6 +1025,20 @@ test("Platform: release status retains stale results and manual checking while a
   const html = renderToString(<PlatformPage />);
   assert.match(text(html), /Stale result.*Automatic checks off.*Last known stable.*Last attempted check:.*Last successful check:.*Check failed: Could not reach GitHub.*Check now/);
   assert.doesNotMatch(html, /disabled=""[^>]*>Check now/);
+  assert.match(text(html), /Automatically check for updates.*GitHub, once a day/);
+  assert.equal((text(html).match(/Automatically check for updates/g) ?? []).length, 1);
+  transport.onMessage({ type: "hello", version: "test", platform: "test", api: 1, surveyBands: [], access: "listen", capabilities: ["host"] });
+  const listen = renderToString(<PlatformPage />);
+  assert.doesNotMatch(listen, />Check now<\/button>|Automatically check for updates/);
+  assert.match(text(listen), /Stale result/);
+  transport.onMessage({ type: "hello", version: "test", platform: "test", api: 1, surveyBands: [], access: "control", capabilities: ["host"] });
+  setView("platform", "updates", "review");
+  assert.match(text(renderToString(<PlatformPage />)), /Back to updates.*Package provenance.*Not established.*Local compatibility.*Not assessed/);
   // The richer protocol is optional: an older recorder offers no unsupported action.
   host({ os: synced }); assert.doesNotMatch(renderToString(<PlatformPage />), />Check now<\/button>|Last successful check/);
+  transport.onMessage({ type: "hello", version: "old", platform: "unknown", api: 1, surveyBands: [], access: "control", capabilities: [] });
+  const unknown = text(renderToString(<PlatformPage />));
+  assert.match(unknown, /Native release information is unavailable.*View releases on GitHub/);
+  assert.doesNotMatch(unknown, /hosting provider|Check now|Automatically check for updates/);
+
 });
