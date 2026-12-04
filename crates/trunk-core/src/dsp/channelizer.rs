@@ -376,18 +376,17 @@ impl Channelizer {
         let fc = cutoff_hz / self.fs;
         let h = blackman_sinc(p, fc);
         let sum: f64 = h.iter().sum();
-        let f: Vec<Complex32> = (0..m)
-            .map(|k| {
-                let src = if k < m / 2 { k } else { n - m + k };
-                let (mut ar, mut ai) = (0.0f64, 0.0f64);
-                for (i, v) in h.iter().enumerate() {
-                    let ph = -2.0 * PI * ((src * i) % n) as f64 / n as f64;
-                    ar += v / sum * ph.cos();
-                    ai += v / sum * ph.sin();
-                }
-                Complex32::new((ar / n as f64) as f32, (ai / n as f64) as f32)
-            })
-            .collect();
+        // Use the planned FFT instead of M * P trigonometric terms. Long
+        // high-rate filters must not stall the first grant's source lock.
+        // Separate buffers preserve any partly filled live input block.
+        let mut taps = vec![Complex32::default(); n];
+        for (out, &tap) in taps.iter_mut().zip(&h) { out.re = (tap / sum) as f32; }
+        let mut spectrum = vec![Complex32::default(); n];
+        self.fwd.process_outofplace_with_scratch(&mut taps, &mut spectrum, &mut self.scratch_fwd);
+        let f: Vec<Complex32> = (0..m).map(|k| {
+            let src = if k < m / 2 { k } else { n - m + k };
+            spectrum[src] / n as f32
+        }).collect();
         self.filters.push((key, f));
         self.filters.len() - 1
     }
@@ -601,6 +600,85 @@ mod tests {
             (20_000_000.0, 96_000.0, 156_250.0),
         ] {
             assert_eq!(Channelizer::new(fs, min, 0.0).output_rate(), expected);
+        }
+    }
+
+    /// Independent reference: the original selected-bin direct transform.
+    fn direct_filter(c: &Channelizer, cutoff: f64) -> Vec<Complex32> {
+        let h = blackman_sinc(c.p, cutoff / c.fs);
+        let sum: f64 = h.iter().sum();
+        (0..c.m).map(|k| {
+            let src = if k < c.m / 2 { k } else { c.n - c.m + k };
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, &v) in h.iter().enumerate() {
+                let ph = -2.0 * PI * ((src * i) % c.n) as f64 / c.n as f64;
+                re += v / sum * ph.cos();
+                im += v / sum * ph.sin();
+            }
+            Complex32::new((re / c.n as f64) as f32, (im / c.n as f64) as f32)
+        }).collect()
+    }
+
+    fn response_error(c: &Channelizer, expected: &[Complex32]) -> f32 {
+        let got = &c.filters[0].1;
+        assert_eq!(got.len(), expected.len());
+        assert!(got.iter().chain(expected).all(|v| v.re.is_finite() && v.im.is_finite()));
+        // Undo the common 1/N FFT normalization: absolute gain error.
+        got.iter().zip(expected).map(|(a, b)| (*a - *b).norm() * c.n as f32).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn fft_filter_matches_the_original_direct_response() {
+        for fs in [2_400_000.0, 2_500_000.0, 10_000_000.0] {
+            let mut c = Channelizer::new(fs, 24_000.0, 0.0);
+            c.add_head(100_000.0, 7000.0, 0.0);
+            let error = response_error(&c, &direct_filter(&c, 7000.0));
+            assert!(error < 1e-6, "{fs}: filter gain differs by {error}");
+        }
+    }
+
+    #[test]
+    fn constructing_another_filter_preserves_partial_live_input() {
+        let mut control = Channelizer::new(10_000_000.0, 24_000.0, 0.0);
+        let mut changed = Channelizer::new(10_000_000.0, 24_000.0, 0.0);
+        let (a, _, _) = control.add_head(-887_500.0, 7000.0, 0.0);
+        let (b, _, _) = changed.add_head(-887_500.0, 7000.0, 0.0);
+        let iq = tone(control.fs, -887_350.0, 4 * control.l);
+        let split = control.l / 3;
+        assert_eq!(control.feed(&iq[..split]), (split, false));
+        assert_eq!(changed.feed(&iq[..split]), (split, false));
+        changed.add_head(100_000.0, 6500.0, 0.0);
+        let collect = |c: &mut Channelizer, id| {
+            let (mut at, mut out) = (split, Vec::new());
+            while at < iq.len() {
+                let (used, ran) = c.feed(&iq[at..]);
+                at += used;
+                if ran { out.extend_from_slice(c.output(id).unwrap()); }
+            }
+            out
+        };
+        assert_eq!(collect(&mut control, a), collect(&mut changed, b));
+    }
+
+    #[test]
+    #[ignore = "filter setup/direct-response measurement; guarded release run"]
+    fn filter_setup_measurement() {
+        use std::time::Instant;
+        // Generic DSP clocks, not advertised Airspy R2 hardware rates.
+        for fs in [2_500_000.0, 10_000_000.0, 20_000_000.0, 61_440_000.0] {
+            let t = Instant::now();
+            let mut c = Channelizer::new(fs, 24_000.0, 0.0);
+            c.add_head(100_000.0, 7000.0, 0.0);
+            let setup_ms = t.elapsed().as_secs_f64() * 1000.0;
+            let t = Instant::now();
+            c.add_head(200_000.0, 7000.0, 0.0);
+            let cached_ms = t.elapsed().as_secs_f64() * 1000.0;
+            let t = Instant::now();
+            let expected = direct_filter(&c, 7000.0);
+            let direct_ms = t.elapsed().as_secs_f64() * 1000.0;
+            let error = response_error(&c, &expected);
+            assert!(error < 1e-6, "{fs}: filter gain differs by {error}");
+            println!("filter_setup rate={fs} fft={} taps={} bins={} setup_ms={setup_ms:.3} cached_ms={cached_ms:.3} direct_ms={direct_ms:.3} gain_error={error:.3e}", c.n, c.p, c.m);
         }
     }
 

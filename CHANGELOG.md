@@ -6,6 +6,7 @@ under `## [<version>]` when the tag `v<version>` is pushed).
 ## [Unreleased]
 
 - Decoding: keep channelizer filters narrow at high source rates, preventing a strong close carrier from suppressing voice in a synthetic 10 MS/s reproduction. Rates up to 2.5 MS/s retain their filtering geometry.
+- DSP: build cached channelizer filter responses with the shared FFT, avoiding the direct transform's growing first-head setup cost.
 - Development: synthetic Airspy two-rate conversion/voice measurements, callback-loss unit checks and a deterministic source-queue stall fixture.
 
 ## [0.5.0] — 2026-11-23

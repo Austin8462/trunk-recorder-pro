@@ -255,7 +255,10 @@ The default grows the FFT and taps together above 2.5 MSPS: a fixed tap count
 broadened the transition in Hz and let a strong close carrier reach the voice
 decoder's nonlinear front end. Rates at or below 2.5 MSPS retain their geometry.
 Higher-rate filtering intentionally changes; FFT work and first-head filter setup
-also grow. The existing decoder output rates are preserved as N grows. Block and filter durations depend on the power-of-two scale, with up
+also grow. Filter responses use the planned forward FFT and are cached per cutoff;
+separate temporary buffers preserve partly filled live input when adding a filter.
+The existing decoder output rates are preserved as N grows. Block and filter
+durations depend on the power-of-two scale, with up
 to about 9.83 ms per block and 1.64 ms group delay just above a scale boundary.
 Explicit `with_size` remains available for experiments. Noise and waterfall
 levels are per FFT bin: increasing N narrows the bins and changes their reported

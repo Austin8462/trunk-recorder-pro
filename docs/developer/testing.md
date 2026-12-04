@@ -215,6 +215,7 @@ For a counterfactual that excludes callback/source queues, run:
 
 ```bash
 cargo run --release -p trunk-core --example airspy_filter --locked
+cargo test --release -p trunk-core --lib --locked dsp::channelizer::tests::filter_setup_measurement -- --ignored --nocapture --test-threads=1
 ```
 
 This shares the same synthetic voice fixture, adds a weak-signal-only control,
@@ -234,3 +235,11 @@ first head's filter construction, separately from its processing timer. Compare
 `work_pct` only on complete, equal-payload controls: a failed decoder may appear
 cheaper because it recovers less voice. These are wall-work measurements, not
 retired-instruction counts or a production scheduling guarantee.
+
+The setup measurement compares FFT response construction with the original direct
+transform, including generic DSP clocks above the R2's supported rates. It reports
+first-head and cached-head setup separately, and checks the full selected response
+against the direct calculation within floating-point error. It does not assert a
+host-specific wall-clock deadline. Ordinary tests check this response at both
+unchanged and enlarged geometries and verify that creating a different filter
+while a live block is partly filled preserves that channel's output exactly.
