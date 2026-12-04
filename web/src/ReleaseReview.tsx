@@ -8,6 +8,7 @@ import { ReleaseCheckDetails } from "./ReleaseCheck.tsx";
 type QueryError = { type: "error"; message: string };
 type NoteState = { loading: boolean; note?: ReleaseNote; error?: string };
 export interface ReviewState {
+  viewId: number;
   page: ReleaseHistoryPage | null;
   entries: ReleaseEntry[];
   notes: Record<number, NoteState>;
@@ -20,17 +21,17 @@ const readError = (e: ReleaseReadError | null) => e === "snapshotChanged" ? "The
 
 /** A view pins one snapshot. Late replies, reconnects and replaced snapshots never mix rows or notes. */
 export class ReleaseReviewModel {
-  private state: ReviewState = { page: null, entries: [], notes: {}, busy: false, error: null, changed: false };
+  private state: ReviewState = { viewId: 0, page: null, entries: [], notes: {}, busy: false, error: null, changed: false };
   private epoch = 0;
   private listeners = new Set<() => void>();
   constructor(private history = releaseHistory, private notes = releaseNotes) {}
   snapshot = () => this.state;
   subscribe = (f: () => void) => { this.listeners.add(f); return () => { this.listeners.delete(f); }; };
   private set(p: Partial<ReviewState>) { this.state = { ...this.state, ...p }; this.listeners.forEach((f) => f()); }
-  disconnect() { this.epoch++; this.set({ busy: false, notes: {}, error: "Disconnected. Reconnect to reload cached releases." }); }
+  disconnect() { this.epoch++; this.set({ viewId: this.epoch, busy: false, notes: {}, error: "Disconnected. Reconnect to reload cached releases." }); }
   async reload() {
     const epoch = ++this.epoch;
-    this.set({ busy: true, error: null, changed: false, notes: Object.fromEntries(Object.entries(this.state.notes).filter(([, n]) => !n.loading)) });
+    this.set({ viewId: epoch, busy: true, error: null, changed: false, notes: {} });
     const r: ReleaseHistoryResult | QueryError = await this.history();
     if (epoch !== this.epoch) return;
     if (r.type !== "releaseHistoryResult" || !r.page || r.error) {
@@ -53,8 +54,8 @@ export class ReleaseReviewModel {
     this.set({ page: { ...page, nextCursor: r.page.nextCursor }, entries: [...this.state.entries, ...r.page.entries], busy: false });
   }
   async expand(releaseId: number) {
-    const { page, notes } = this.state;
-    if (!page || notes[releaseId]?.loading || notes[releaseId]?.note) return;
+    const { page, notes, busy } = this.state;
+    if (!page || busy || notes[releaseId]?.loading || notes[releaseId]?.note) return;
     const epoch = this.epoch;
     this.set({ notes: { ...notes, [releaseId]: { loading: true } } });
     const r: ReleaseNotesResult | QueryError = await this.notes(page.snapshotId, releaseId);
@@ -68,9 +69,9 @@ export class ReleaseReviewModel {
   }
 }
 
-export function ReleaseRow({ entry: e, selected, state, onExpand }: { entry: ReleaseEntry; selected: boolean; state?: NoteState; onExpand: () => void }) {
-  return <details className={`release-row${selected ? " release-target" : ""}`} onToggle={(event) => { if (event.currentTarget.open) onExpand(); }}>
-    <summary>
+export function ReleaseRow({ entry: e, selected, state, onExpand, disabled = false }: { entry: ReleaseEntry; selected: boolean; state?: NoteState; onExpand: () => void; disabled?: boolean }) {
+  return <details className={`release-row${selected ? " release-target" : ""}`} onToggle={(event) => { if (event.currentTarget.open) { if (disabled) event.currentTarget.open = false; else onExpand(); } }}>
+    <summary aria-disabled={disabled || undefined}>
       <span className="release-version">v{e.version}{selected && <span className="chip">Latest stable</span>}</span>
       <span className="release-title">{e.title || e.tag}{e.titleTruncated && <span className="muted"> · title shortened</span>}</span>
       <time dateTime={new Date(e.publishedAt * 1000).toISOString()}>{new Date(e.publishedAt * 1000).toLocaleDateString()}</time>
@@ -86,7 +87,7 @@ export function ReleaseRow({ entry: e, selected, state, onExpand }: { entry: Rel
   </details>;
 }
 
-export function ReviewList({ state, onMore, onExpand }: { state: ReviewState; onMore: () => void; onExpand: (id: number) => void }) {
+export function ReviewList({ state, onMore, onExpand, readable = true }: { state: ReviewState; onMore: () => void; onExpand: (id: number) => void; readable?: boolean }) {
   const p = state.page;
   if (!p) return <p className="empty">{state.busy ? "Reading cached releases…" : "No complete release catalogue to review."}</p>;
   const heading = p.scope === "intervening" ? `Changes across ${p.stableVersionCount} stable version${p.stableVersionCount === 1 ? "" : "s"}` : p.scope === "matching" ? "Published release" : p.check.comparison === "unknown" ? "Version range unknown" : "Stable release catalogue";
@@ -97,7 +98,7 @@ export function ReviewList({ state, onMore, onExpand }: { state: ReviewState; on
     <p className="small muted">Displayed {state.entries.length} of {p.releaseCount} published entries{p.releaseCount !== p.stableVersionCount ? ` · ${p.stableVersionCount} distinct stable versions` : ""}</p>
     {p.scope === "catalogue" && <p className="small">{p.check.comparison === "ahead" ? "Declared version is ahead of stable. No downgrade is suggested." : "Showing published stable releases without an intervening version range."}</p>}
     {state.entries.length === 0 && <p className="empty">No eligible stable releases found.</p>}
-    <div className="release-list">{state.entries.map((e) => <ReleaseRow key={`${p.snapshotId}/${e.id}`} entry={e} selected={e.id === p.check.latestStable?.id} state={state.notes[e.id]} onExpand={() => onExpand(e.id)} />)}</div>
+    <div className="release-list">{state.entries.map((e) => <ReleaseRow key={`${state.viewId}/${p.snapshotId}/${e.id}`} disabled={state.busy || !readable} entry={e} selected={e.id === p.check.latestStable?.id} state={state.notes[e.id]} onExpand={() => onExpand(e.id)} />)}</div>
     {p.nextCursor && <button className="btn ghost" type="button" disabled={state.busy || state.changed} onClick={onMore}>{state.busy ? "Reading…" : "Show remaining releases"}</button>}
   </section>;
 }
@@ -148,7 +149,7 @@ export function ReleaseUpdates() {
       {state.error && <p role="status">{state.error}</p>}
       {!supported && c && <p className="muted">Cached release review is not supported by this recorder. Use the GitHub release link.</p>}
     </Card>
-    {supported && <ReviewList state={state} onMore={() => { if (s.connected) void model.more(); }} onExpand={(id) => { if (s.connected) void model.expand(id); }} />}
+    {supported && <ReviewList state={state} readable={s.connected} onMore={() => { if (s.connected) void model.more(); }} onExpand={(id) => { if (s.connected) void model.expand(id); }} />}
     {review && <ReleaseLocalFacts check={check} os={s.host?.platform.os} arch={s.host?.platform.arch} />}
   </div>;
 }

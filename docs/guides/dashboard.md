@@ -411,7 +411,8 @@ explicit. Removed historical releases cannot be recovered from the current upstr
 The view pins one snapshot. If new information arrives, expanded rows keep their original
 context until **Reload cached view** selects the replacement. A replaced cursor or note
 request is reported rather than mixing snapshots. Reloading the cache does not trigger a
-network check. A server restart clears its cache. Listen users may review public cached
+network check. Reloading or reconnecting closes expanded notes; reopen a row to read its
+cached notes again. Rows cannot expand while reloading or disconnected. A server restart clears its cache. Listen users may review public cached
 notes but cannot trigger checks or change the automatic setting.
 
 Review lists only local version/OS/architecture facts already reported. Package provenance

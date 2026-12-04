@@ -87,7 +87,7 @@ test("published notes remain escaped inert source text, with absence and truncat
 });
 
 test("review distinguishes note entries, distinct versions, incomplete first checks and unknown/ahead ranges", () => {
-  const state: ReviewState = { page: { ...page(), releaseCount: 4, stableVersionCount: 3 }, entries: [entry(1)], notes: {}, busy: false, changed: false, error: null };
+  const state: ReviewState = { viewId: 0, page: { ...page(), releaseCount: 4, stableVersionCount: 3 }, entries: [entry(1)], notes: {}, busy: false, changed: false, error: null };
   let html = text(renderToString(<ReviewList state={state} onMore={() => {}} onExpand={() => {}} />));
   assert.match(html, /Changes across 3 stable versions.*Complete scan.*Displayed 1 of 4 published entries.*3 distinct stable versions/);
   assert.doesNotMatch(html, /releases will be installed|Install now|Download only|Continue/);
@@ -103,4 +103,30 @@ test("local facts do not turn publisher warnings or a declared version into a co
   const html = text(renderToString(<ReleaseLocalFacts check={check} os="Linux" arch="aarch64" />));
   assert.match(html, /Running · declared.*1.0.0.*Linux.*aarch64.*Package provenance.*Not established.*Local compatibility.*Not assessed/);
   assert.doesNotMatch(html, /compatible|passed|verified|migration ready|Install now/i);
+});
+
+
+test("same-snapshot reload resets expanded rows and refetches notes without an indefinitely open loading row", async () => {
+  let resolve!: (p: ReturnType<typeof result>) => void;
+  let calls = 0, noteCalls = 0;
+  const model = new ReleaseReviewModel(async () => ++calls === 2 ? new Promise((r) => { resolve = r; }) : result(page()),
+    async (s, id) => { noteCalls++; return { type: "releaseNotesResult", id: 1, note: note(s, id), error: null }; });
+  const row = () => ReviewList({ state: model.snapshot(), onMore() {}, onExpand() {} }).props.children.find((x: any) => x?.props?.className === "release-list").props.children[0];
+  await model.reload(); await model.expand(1);
+  const before = row().key;
+  const pending = model.reload();
+  assert.notEqual(row().key, before, "reloading remounts native details so open state cannot outlive cleared notes");
+  assert.deepEqual(model.snapshot().notes, {});
+  await model.expand(1); assert.equal(noteCalls, 1, "old-view notes cannot start during a reload");
+  let expanded = 0;
+  const blocked = ReleaseRow({ entry: entry(1), selected: false, disabled: row().props.disabled, onExpand: () => expanded++ });
+  const target = { open: true }; blocked.props.onToggle({ currentTarget: target });
+  assert.equal(target.open, false); assert.equal(expanded, 0);
+  resolve(result(page())); await pending;
+  assert.equal(row().props.disabled, false);
+  await model.expand(1); assert.equal(noteCalls, 2);
+  const connected = row().key; model.disconnect();
+  assert.notEqual(row().key, connected, "disconnect also closes details before discarding their notes");
+  const offline = ReviewList({ state: model.snapshot(), readable: false, onMore() {}, onExpand() {} });
+  assert.match(renderToString(offline), /aria-disabled="true"/);
 });
