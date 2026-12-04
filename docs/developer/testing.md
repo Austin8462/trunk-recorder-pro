@@ -230,6 +230,15 @@ filtering. Neither
 experiment proves an original production RF condition. The ordinary core tests
 assert close-carrier rejection, passband gain and high-rate pre-roll identity.
 
+For an approved recorded CQPSK P25 Phase 1 input, `airspy_recorded` separates FIR/FFT
+geometry from decoder batching. Supply a raw IQ path, `cu8|cs16|cf32`, source
+rate, channel offset, start and duration in seconds, hexadecimal NAC and an
+explicit offset correction in Hz. It compares legacy, larger-FFT/original-taps
+and scaled geometries, then replays each identical channel vector in fixed and
+native chunks. It prints frame counts and payload hashes, not speech. This is a
+focused diagnostic; it does not replace the full engine corpus or establish a
+production cause. Inputs and any approval required for them stay outside Git.
+
 The core example's `setup_ms` covers channelizer allocation/planning and the
 first head's filter construction, separately from its processing timer. Compare
 `work_pct` only on complete, equal-payload controls: a failed decoder may appear
