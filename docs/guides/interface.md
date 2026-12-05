@@ -28,6 +28,11 @@ On the left is the list of pages:
 | **Interfaces** | Other interfaces (a player, a scanner wall) for people who listen, each on a port of its own: installing them, their ports and what they may do |
 | **Setup** | Sources, systems, recording, the log, plugins |
 
+The page names are links: right-click (or long-press) to open one in another tab or window or
+copy its address. Ctrl-click / Cmd-click and middle-click open another tab too. An ordinary
+click changes pages in place; the browser's Back and Forward buttons work as before. A new tab
+starts with audio off.
+
 A plugin that has a page of its own is listed under **Plugins**. Under the name is the version,
 with a `v<x> available` badge when a newer release is out. Someone signed in as a View user
 sees no **Plugins**, **Interfaces** or **Setup**, and **Platform** needs the app's host access.

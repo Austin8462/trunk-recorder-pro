@@ -284,6 +284,10 @@ changed".
 
 ## Dashboard patterns
 
+Page destinations use `PageLink` (`PageLink.tsx`) with a view and path, so native browser link
+operations remain available. It handles only an ordinary, unmodified click in the current tab;
+its address and `setView` share `viewHref`. Start, Stop and other actions remain buttons.
+
 - **Page:** `.page`, a column 20 px apart; sections headed by
   `h2.section-title` over a `.card-grid` (cards at least 320 px wide).
 - **Card** (`Card` in `charts.tsx`): a title (a link to its page when there

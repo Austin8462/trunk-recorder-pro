@@ -12,6 +12,7 @@ import type { AdjacentSite, CallView, Channel, DroppedCall, ClockInfo, Config, E
 import { DecodePage, SiteIdentityLine } from "./Decode.tsx";
 import { WatchedSites } from "./Systems.tsx";
 import { Overview } from "./Overview.tsx";
+import { App } from "../App.tsx";
 import { EventFeed, EventsPage, eventRows, eventsCsv, eventText, lasted } from "./Events.tsx";
 import { OriginNote, RadioPage, TalkgroupNamesEditor } from "./Radio.tsx";
 import { ToneTable } from "./Tones.tsx";
@@ -1065,4 +1066,15 @@ test("History spans: a week from memory or files; further as the store keeps the
   assert.equal(spans(store), "1h 24h 7d 30d 90d 1y", "a year by default");
   assert.equal(spans({ ...store, backend: "postgres", statsDays: 90 }), "1h 24h 7d 30d 90d");
   assert.equal(spans({ ...store, statsDays: 0 }), "1h 24h 7d 30d 90d 1y", "0: all of it");
+});
+
+
+test("dashboard navigation exposes native page destinations and the current page", () => {
+  const c = defaultConfig();
+  running(c, []);
+  setView("overview");
+  const html = renderToString(<App />);
+  assert.match(html, /<a[^>]*aria-current="page"[^>]*href="#\/overview"/);
+  assert.match(html, /<a[^>]*href="#\/listen"/);
+  assert.doesNotMatch(html, /<a[^>]*>Quit<\/a>/, "Quit remains an action");
 });

@@ -1410,10 +1410,13 @@ export function currentView(): View {
   return state.view;
 }
 
+/** A page's address, also used by native links (including a plugin's own page). */
+export const viewHref = (view: View, ...path: (string | number)[]): string => `#/${[view, ...path.map(String)].map(encodeURIComponent).join("/")}`;
+
 /** Show a page, and what in it (the address's #fragment follows, so back/forward and reloads work). */
 export function setView(view: View, ...path: (string | number)[]): void {
   const p = path.map(String);
-  const hash = `#/${[view, ...p].map(encodeURIComponent).join("/")}`;
+  const hash = viewHref(view, ...p);
   if (location.hash !== hash) history.pushState(null, "", hash);
   set({ view, path: p });
   scrollTo({ top: 0 });

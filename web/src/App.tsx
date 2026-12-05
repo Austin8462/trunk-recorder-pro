@@ -12,6 +12,7 @@ import { PluginPage, PluginsPage, usePluginPages } from "./Plugins.tsx";
 import { Setup, WaitingPill } from "./Setup.tsx";
 import { SignedInAs } from "./Passkeys.tsx";
 import { Light } from "./charts.tsx";
+import { PageLink } from "./PageLink.tsx";
 import { ListenPage } from "./dash/Listen.tsx";
 import { pageHealth, type Health } from "./dash/data.ts";
 import { Overview } from "./dash/Overview.tsx";
@@ -48,23 +49,23 @@ function Nav({ view, health }: { view: View; health: Record<string, Health> }) {
   const plugins = usePluginPages();
   const own = can("plugins") && mayEdit() ? plugins : [];
   const at = useSelect((x) => (x.view === "plugin" ? (x.path[0] ?? "") : ""));
-  const item = (key: string, on: boolean, icon: ReactNode, label: string, go: () => void, h?: Health, extra = "") => (
-    <button key={key} className={`${on ? "on" : ""}${extra}`} aria-current={on ? "page" : undefined} onClick={go} title={h && h.level !== "ok" && h.level !== "idle" ? h.why : label}>
+  const item = (key: string, on: boolean, icon: ReactNode, label: string, to: View, path: string[], h?: Health, extra = "") => (
+    <PageLink key={key} view={to} path={path} className={`${on ? "on" : ""}${extra}`} aria-current={on ? "page" : undefined} title={h && h.level !== "ok" && h.level !== "idle" ? h.why : label}>
       <svg viewBox="0 0 20 20" className="nav-icon" stroke="currentColor" fill="currentColor" aria-hidden="true">
         {icon}
       </svg>
       <span className="nav-label">{label}</span>
       {h && h.level !== "idle" && <Light level={h.level} title={h.why} />}
-    </button>
+    </PageLink>
   );
   return (
     <nav className="rail-nav" aria-label="Sections">
       {pages.flatMap((p) => [
-        item(p, view === p, ICON[p], VIEW_LABEL[p], () => setView(p), health[p], p === "listen" ? " nav-listen" : ""),
+        item(p, view === p, ICON[p], VIEW_LABEL[p], p, [], health[p], p === "listen" ? " nav-listen" : ""),
         ...(p === "plugins" && own.length
           ? [
               <span key="plugins-from" className="nav-rule" aria-hidden="true" />,
-              ...own.map((o) => item(`plugin-${o.id}`, at === o.id, ICON.plugin, o.title, () => setView("plugin", o.id), undefined, " nav-sub")),
+              ...own.map((o) => item(`plugin-${o.id}`, at === o.id, ICON.plugin, o.title, "plugin", [o.id], undefined, " nav-sub")),
               <span key="plugins-to" className="nav-rule" aria-hidden="true" />,
             ]
           : []),

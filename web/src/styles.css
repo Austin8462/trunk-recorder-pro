@@ -906,14 +906,15 @@ input.ob-picker-path:hover, input.ob-picker-path:focus { border-color: var(--lin
 .brand-text { display: flex; flex-direction: column; line-height: 1.2; }
 .brand-text b { font-size: 14px; }
 .rail-nav { display: flex; flex-direction: column; gap: 2px; }
-.rail-nav button { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 0; background: transparent; border-radius: 8px; cursor: pointer; color: var(--muted); text-align: left; font-size: 14px; }
-.rail-nav button:hover { background: var(--panel-2); color: var(--text); }
-.rail-nav button.on { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--text); box-shadow: inset 3px 0 0 var(--accent); }
+.rail-nav a { text-decoration: none; display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 0; background: transparent; border-radius: 8px; cursor: pointer; color: var(--muted); text-align: left; font-size: 14px; }
+.rail-nav a:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.rail-nav a:hover { background: var(--panel-2); color: var(--text); }
+.rail-nav a.on { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--text); box-shadow: inset 3px 0 0 var(--accent); }
 .nav-icon { width: 18px; height: 18px; flex: none; }
 .nav-label { flex: 1; }
 /* Plugins' own pages, under Plugins: indented (in a row, between thin rules instead). */
-.rail-nav button.nav-sub { padding-left: 28px; font-size: 13px; }
-.rail-nav button.nav-sub .nav-icon { width: 15px; height: 15px; }
+.rail-nav a.nav-sub { padding-left: 28px; font-size: 13px; }
+.rail-nav a.nav-sub .nav-icon { width: 15px; height: 15px; }
 .nav-rule { display: none; }
 .main { min-width: 0; padding: 0 28px 56px; max-width: 1480px; width: 100%; }
 .shell .topbar { margin-bottom: 18px; padding: 16px 0 14px; }
@@ -926,10 +927,10 @@ input.ob-picker-path:hover, input.ob-picker-path:focus { border-color: var(--lin
   .rail { position: sticky; top: 0; z-index: 6; height: auto; flex-direction: row; align-items: center; padding: 8px 12px; border-right: 0; border-bottom: 1px solid var(--line); overflow-x: auto; gap: 10px; }
   .rail .brand-text { display: none; }
   .rail-nav { flex-direction: row; }
-  .rail-nav button { padding: 6px 10px; white-space: nowrap; }
-  .rail-nav button.on { box-shadow: inset 0 -2px 0 var(--accent); }
+  .rail-nav a { padding: 6px 10px; white-space: nowrap; }
+  .rail-nav a.on { box-shadow: inset 0 -2px 0 var(--accent); }
   .nav-icon { display: none; }
-  .rail-nav button.nav-sub { padding-left: 10px; font-size: 14px; }
+  .rail-nav a.nav-sub { padding-left: 10px; font-size: 14px; }
   .nav-rule { display: block; margin: 6px 2px; border-left: 1px solid var(--line); align-self: stretch; }
   .main { padding: 0 16px 48px; }
   .shell .topbar { position: static; flex-wrap: wrap; }
@@ -1234,11 +1235,11 @@ table.calls tr.ignored td { opacity: 0.55; }
 .tg-preview td { padding: 4px 8px; border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
 
 /* ── Listen: the scanner ───────────────────────────────────────────────────── */
-.rail-nav button.nav-listen { color: var(--text); font-weight: 600; background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent); margin: 4px 0; padding: 10px; }
-.rail-nav button.nav-listen .nav-icon { color: var(--accent); }
-.rail-nav button.nav-listen.on { background: var(--accent); color: var(--accent-ink); box-shadow: none; }
-.rail-nav button.nav-listen.on .nav-icon { color: var(--accent-ink); }
-@media (max-width: 900px) { .rail-nav button.nav-listen { margin: 0 2px; padding: 6px 12px; } }
+.rail-nav a.nav-listen { color: var(--text); font-weight: 600; background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent); margin: 4px 0; padding: 10px; }
+.rail-nav a.nav-listen .nav-icon { color: var(--accent); }
+.rail-nav a.nav-listen.on { background: var(--accent); color: var(--accent-ink); box-shadow: none; }
+.rail-nav a.nav-listen.on .nav-icon { color: var(--accent-ink); }
+@media (max-width: 900px) { .rail-nav a.nav-listen { margin: 0 2px; padding: 6px 12px; } }
 
 .listen { display: grid; grid-template-columns: minmax(320px, 440px) minmax(0, 1fr); gap: 16px; align-items: start; }
 @media (max-width: 900px) { .listen { grid-template-columns: minmax(0, 1fr); } }

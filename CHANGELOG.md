@@ -5,6 +5,8 @@ under `## [<version>]` when the tag `v<version>` is pushed).
 
 ## [Unreleased]
 
+- **Navigation:** sidebar pages, including plugin pages, can be opened in another tab or window with the browser's link menu, Ctrl/Cmd-click or middle-click.
+
 ## [0.6.4] — 2026-12-05
 
 A fix for P25 control channels next to a much stronger channel, which on fast radios (Airspy, SDRplay, HackRF at

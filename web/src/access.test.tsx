@@ -67,6 +67,8 @@ test("View: every page renders on the config it's given, without setup, plugins,
     const html = renderToString(<App />);
     const page = text(html);
     assert.doesNotMatch(nav(html), /Setup|Plugins|Interfaces/, `${view}: no editing pages in the navigation`);
+    assert.match(html, /<a[^>]*href="#\/listen"/, "Listen has a native link destination");
+    assert.doesNotMatch(html, /<a[^>]*href="#\/(setup|plugins|interfaces)(?:["/])/, "links preserve access restrictions");
     assert.doesNotMatch(html, />(Start|Stop|Quit|Restart|Setup|Setup guide|Open setup|Setup → Data|Signals in Setup|Review in Setup)</, `${view}: nothing that runs the recorder`);
     if (["plugin", "plugins", "interfaces", "setup"].includes(view)) assert.match(html, /<h1>Overview<\/h1>/, `${view}: the Overview in its place`);
     assert.doesNotMatch(page, /Allowed origins|Hosts to check|Record the control channel/, view);
