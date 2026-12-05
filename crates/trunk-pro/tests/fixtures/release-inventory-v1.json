@@ -1,0 +1,85 @@
+{
+  "artifacts": [
+    {
+      "architectures": [
+        "wasm32"
+      ],
+      "filename": "trunk-pro-1.2.3-browser.zip",
+      "format": "zip",
+      "id": "browser",
+      "platform": null,
+      "runtime": "browser",
+      "sha256": "fd32e1a06dfa44cdd95b772ab5e816a8a404fe83c70aa4ce669e26d031e3c733",
+      "size": 44
+    },
+    {
+      "architectures": [
+        "aarch64"
+      ],
+      "filename": "trunk-pro-1.2.3-linux-aarch64.tar.gz",
+      "format": "tar.gz",
+      "id": "linux-aarch64",
+      "platform": "linux",
+      "runtime": "native",
+      "sha256": "97412b257261b101e70ed26154830bc761481851f24ca5a2fb29078820b44bee",
+      "size": 50
+    },
+    {
+      "architectures": [
+        "x86_64"
+      ],
+      "filename": "trunk-pro-1.2.3-linux-x86_64.tar.gz",
+      "format": "tar.gz",
+      "id": "linux-x86_64",
+      "platform": "linux",
+      "runtime": "native",
+      "sha256": "531d208df6f6b98ab5f6969f62a6775810aa6cb0058e524e5d219c334b39098e",
+      "size": 49
+    },
+    {
+      "architectures": [
+        "aarch64",
+        "x86_64"
+      ],
+      "filename": "trunk-pro-1.2.3-macos.dmg",
+      "format": "dmg",
+      "id": "macos-app",
+      "platform": "macos",
+      "runtime": "native",
+      "sha256": "aa78cbb828eeea4c66cab147a3d665fc0af3a2137a39ee8c7ac4454be9ab7c52",
+      "size": 46
+    },
+    {
+      "architectures": [
+        "aarch64",
+        "x86_64"
+      ],
+      "filename": "trunk-pro-1.2.3-macos-universal.tar.gz",
+      "format": "tar.gz",
+      "id": "macos-cli",
+      "platform": "macos",
+      "runtime": "native",
+      "sha256": "18d5ba5c92bd6dc654cce2529ca5f02e88cd93050564372a2eb582fdea4ccc30",
+      "size": 46
+    },
+    {
+      "architectures": [
+        "x86_64"
+      ],
+      "filename": "trunk-pro-1.2.3-windows-x86_64.zip",
+      "format": "zip",
+      "id": "windows-x86_64",
+      "platform": "windows",
+      "runtime": "native",
+      "sha256": "3b2d509d3e76139f5358e7f912784f522b3eb87ab27498f03e5be17c4a48f2f7",
+      "size": 51
+    }
+  ],
+  "channel": "stable",
+  "declaredVersion": "1.2.3",
+  "packageVersion": "1.2.3",
+  "repository": "TrunkRecorder/trunk-recorder-pro",
+  "schemaVersion": 1,
+  "sourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "tag": "v1.2.3"
+}

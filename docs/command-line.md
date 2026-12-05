@@ -33,6 +33,7 @@ tools. Most people only ever run `trunk-pro` with no arguments and do the rest i
 | [`tune`](#tune) | Find a radio's best gain on a recorder that is recording |
 | [`tool …`](#tool) | Diagnostics: one channel's decode, scans, re-vocoding; [developer tools](developer/tools.md) too |
 | [`update check`](#update-check) | Check stable application releases without installing |
+| [`update plan`](#update-plan) | Inspect stable package inventory and explicit unknowns, without downloading/installing |
 | [`plugin …`](#plugin) | Find, install, update, remove and test plugins |
 | [`interface …`](#interface) | Find, install, update and remove interfaces, or add a folder of your own |
 | [`access …`](#access) | Signing in: users and their access tokens, and turning it on or off |
@@ -626,6 +627,31 @@ exits zero whether a newer release exists; a failed or incomplete check exits 1.
 match does not prove that the binary is an official release package. Prerelease versions are
 identified, and a version ahead of the stable release never recommends a downgrade.
 Each invocation has its own state; no persistent or cross-process cache is created.
+
+## update plan
+
+```bash
+trunk-pro update plan [--version VERSION] [--json]
+```
+
+Read-only stable package planning for the invoked binary's declared version and
+runtime OS/architecture. The default target is the highest unambiguous stable
+version; `--version` requests an exact stable version (one leading `v` is accepted).
+It shares complete discovery with `update check`, then validates published v1
+inventory and asset metadata. No recorder config, database, radios or running
+service are opened, and no package archive is downloaded or installed.
+
+A matching/ahead version reports no upgrade; explicitly inspecting an older
+release does not authorize a downgrade. Legacy missing inventory and unsupported
+platform/schema are explicit diagnostics. Available metadata does not establish
+archive bytes, publisher authentication, installed provenance or compatibility.
+
+`--json` reports the same assessment and facts as text, including check/snapshot,
+asset IDs, published size/SHA-256, retry time and exit code. Exit0 means diagnostic
+completion (including honest unknowns);1 means retrieval/validation failure;
+2 means invalid arguments or absent/ambiguous explicit target. A zero exit never
+means ready to install. See [Update planning](developer/update-planning.md) for
+the contract, bounds, trust model and precise diagnostic behavior.
 
 ## plugin
 

@@ -276,9 +276,25 @@ fn request(url: &str, timeout: Duration, status_errors: bool) -> Result<ureq::ht
 }
 
 pub fn get_response(url: &str, limit: u64, timeout: Duration) -> Result<HttpResponse, String> {
-    let mut r = request(url, timeout, false)?;
+    read_response(request(url, timeout, false)?, limit)
+}
+
+/// Planner metadata only. The caller must approve each Location before another
+/// request. Existing add-on/discovery redirect behavior is deliberately unchanged.
+pub(crate) fn get_metadata_response(url: &str, limit: u64, timeout: Duration) -> Result<HttpResponse, String> {
+    // The only HTTP exception is a loopback unit fixture; production always
+    // requires HTTPS in addition to the planner's destination checks.
+    let fixture = cfg!(test) && url.starts_with("http://127.0.0.1:");
+    let agent: ureq::Agent = ureq::Agent::config_builder().https_only(!fixture).timeout_global(Some(timeout)).http_status_as_error(false).max_redirects(0)
+        .user_agent(concat!("trunk-pro/", env!("CARGO_PKG_VERSION"))).build().into();
+    let accept = if url.starts_with("https://api.github.com/") && !url.contains("/releases/assets/") { "application/vnd.github+json" } else { "application/octet-stream" };
+    let r = agent.get(url).header("Accept", accept).call().map_err(|_| "Could not read release metadata.".to_string())?;
+    read_response(r, limit)
+}
+
+fn read_response(mut r: ureq::http::Response<ureq::Body>, limit: u64) -> Result<HttpResponse, String> {
     let mut headers = BTreeMap::new();
-    for name in ["link", "retry-after", "x-ratelimit-remaining", "x-ratelimit-reset"] {
+    for name in ["link", "retry-after", "x-ratelimit-remaining", "x-ratelimit-reset", "location"] {
         let values: Vec<_> = r.headers().get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
         if !values.is_empty() { headers.insert(name.to_string(), values.join(", ")); }
     }
@@ -595,6 +611,24 @@ pub(crate) mod tests {
         assert_eq!(truncated.status, 429); assert_eq!(truncated.headers["retry-after"], "120");
         assert!(!truncated.body_complete); assert!(truncated.body.is_empty());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn planner_metadata_returns_redirects_without_contacting_the_destination() {
+        use std::io::{Read, Write};
+        let destination = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); destination.set_nonblocking(true).unwrap();
+        let location = format!("http://{}/must-not-be-requested", destination.local_addr().unwrap());
+        let source = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let url = format!("http://{}", source.local_addr().unwrap());
+        let expected = location.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = source.accept().unwrap(); stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = [0; 2048]; stream.read(&mut request).unwrap();
+            write!(stream, "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\nLocation: {location}\r\nRetry-After: 120\r\n\r\n").unwrap();
+        });
+        let r = get_metadata_response(&url, 100, Duration::from_secs(5)).unwrap();
+        assert_eq!(r.status, 302); assert_eq!(r.headers["location"], expected); assert_eq!(r.headers["retry-after"], "120");
+        assert_eq!(destination.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock); server.join().unwrap();
+        assert!(get_metadata_response("http://example.invalid/", 100, Duration::from_secs(1)).is_err());
     }
 
     #[test]

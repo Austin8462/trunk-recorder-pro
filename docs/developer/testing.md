@@ -61,6 +61,17 @@ assertions cover stale badges, timestamps, errors and manual controls. No GitHub
 production inputs or live release dependency is needed. The optional ignored
 `live_stable_releases` test contacts GitHub deliberately; it is not part of offline validation.
 
+Read-only package planning has producer-compatible offline inventory fixtures in
+`update_plan.rs` and `crates/trunk-pro/tests/fixtures/release-inventory-v1.json`:
+exact native CLI mappings, absent/unsupported/invalid metadata, source/asset
+replacement, duplicate keys/types/identities, byte/depth/node limits, constrained
+redirects checked before requests, shared deadlines and quota handling. Request
+spies ensure no package archive is fetched. Cache observations remain coherent
+under concurrent readers and replacement/failure. `store.rs` verifies no automatic
+redirect following over loopback. `tests/update_plan_cli.rs` checks real executable
+failure JSON/exit codes, help and unchanged global version behavior. These tests
+need neither a GitHub token nor a running recorder. See [Update planning](update-planning.md).
+
 ### The call store on PostgreSQL
 
 The call store's tests run on SQLite always, and on PostgreSQL too when `TRP_PG_URL` names a

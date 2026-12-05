@@ -12,7 +12,7 @@ use crate::store::{self, HttpResponse};
 
 const API: &str = "https://api.github.com/repos/TrunkRecorder/trunk-recorder-pro/releases?per_page=100";
 const DAY: Duration = Duration::from_secs(24 * 3600);
-const MIN_RETRY: Duration = Duration::from_secs(60);
+pub(crate) const MIN_RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,9 +59,16 @@ struct Catalog { id: String, records: Vec<Record>, latest: Option<StableRelease>
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryStatus {
-    snapshot_id: Option<String>,
-    release_count: Option<usize>,
-    stable_version_count: Option<usize>,
+    pub(crate) snapshot_id: Option<String>,
+    pub(crate) release_count: Option<usize>,
+    pub(crate) stable_version_count: Option<usize>,
+}
+
+/// One immutable cache observation for platform-side read-only consumers.
+pub(crate) struct ReleaseObservation {
+    pub status: Status,
+    pub snapshot_id: Option<String>,
+    pub releases: Vec<StableRelease>,
 }
 
 struct Discovery {
@@ -292,6 +299,12 @@ impl Checker {
         result
     }
 
+    pub(crate) fn observation(&self) -> ReleaseObservation {
+        let s = self.state.lock().unwrap();
+        ReleaseObservation { status: self.status_at(&s, (self.clock)()), snapshot_id: s.catalog.as_ref().map(|c| c.id.clone()),
+            releases: s.catalog.as_ref().map(|c| c.records.iter().map(|r| r.entry.release.clone()).collect()).unwrap_or_default() }
+    }
+
     /// Standalone CLI: no recorder, config files, sockets or persistent cache.
     fn once(&self) -> Status {
         self.begin(&mut self.state.lock().unwrap(), (self.clock)());
@@ -318,9 +331,18 @@ struct Release {
     name: Option<String>, body: Option<String>,
 }
 
-fn discover() -> Result<Discovery, Failure> {
+fn discover() -> Result<Discovery, Failure> { discover_using(&store::get_response) }
+
+fn discover_using(get: &dyn Fn(&str, u64, Duration) -> Result<HttpResponse, String>) -> Result<Discovery, Failure> {
     let began = Instant::now();
-    discover_with(&store::get_response, &|| began.elapsed(), &|| crate::clock::unix_s(), LIMITS)
+    discover_with(get, &|| began.elapsed(), &|| crate::clock::unix_s(), LIMITS)
+}
+
+/// The planner uses the same complete discovery with redirects disabled. It has
+/// independent CLI state, and never replaces a running recorder's successful cache.
+pub(crate) fn observe_for_plan() -> ReleaseObservation {
+    let checker = Checker::new(env!("CARGO_PKG_VERSION"), Arc::new(now), Arc::new(|| discover_using(&store::get_metadata_response)));
+    checker.once(); checker.observation()
 }
 
 fn discover_with(get: &dyn Fn(&str, u64, Duration) -> Result<HttpResponse, String>, elapsed: &dyn Fn() -> Duration, unix: &dyn Fn() -> f64, limits: Limits) -> Result<Discovery, Failure> {
@@ -338,15 +360,7 @@ fn discover_with(get: &dyn Fn(&str, u64, Duration) -> Result<HttpResponse, Strin
             let r = get(&url, limits.page_bytes, remaining.min(Duration::from_secs(20)))
                 .map_err(|_| failure("network", "Could not read GitHub's release response; check connectivity and try again."))?;
             wait = wait.max(server_wait(&r, unix()));
-            if r.status != 200 {
-                let secondary = r.status == 403 && serde_json::from_slice::<serde_json::Value>(&r.body).ok()
-                    .and_then(|v| v["message"].as_str().map(str::to_ascii_lowercase)).is_some_and(|m| m.contains("rate limit"));
-                let limited = r.status == 429 || r.status == 403 && (secondary || wait > Duration::ZERO || r.headers.get("x-ratelimit-remaining").is_some_and(|v| v == "0"));
-                let mut e = if limited { failure("rateLimited", "GitHub rate-limited the release check. Wait until the retry time.") }
-                    else { failure("http", "GitHub did not return a release list; the check failed.") };
-                e.wait = wait;
-                return Err(e);
-            }
+            if let Some(e) = response_failure_with_wait(&r, wait) { return Err(e); }
             if !r.body_complete { return Err(failure("incomplete", "GitHub's release response was not read completely.")); }
             bytes = bytes.saturating_add(r.body.len());
             if bytes > limits.total_bytes || r.body.len() as u64 > limits.page_bytes || elapsed() >= limits.deadline {
@@ -419,7 +433,20 @@ fn next_page(link: Option<&str>) -> Result<Option<String>, Failure> {
     Ok(next)
 }
 
-fn server_wait(r: &HttpResponse, unix: f64) -> Duration {
+/// Shared GitHub error classification; bodies are inspected but never reported.
+pub(crate) fn response_failure(r: &HttpResponse, unix: f64) -> Option<Failure> { response_failure_with_wait(r, server_wait(r, unix)) }
+
+fn response_failure_with_wait(r: &HttpResponse, wait: Duration) -> Option<Failure> {
+    if r.status == 200 { return None; }
+    let secondary = r.status == 403 && serde_json::from_slice::<serde_json::Value>(&r.body).ok()
+        .and_then(|v| v["message"].as_str().map(str::to_ascii_lowercase)).is_some_and(|m| m.contains("rate limit"));
+    let limited = r.status == 429 || r.status == 403 && (secondary || wait > Duration::ZERO || r.headers.get("x-ratelimit-remaining").is_some_and(|v| v == "0"));
+    let mut e = if limited { failure("rateLimited", "GitHub rate-limited the release check. Wait until the retry time.") }
+        else { failure("http", "GitHub did not return a release list; the check failed.") };
+    e.wait = wait; Some(e)
+}
+
+pub(crate) fn server_wait(r: &HttpResponse, unix: f64) -> Duration {
     let until = |t: f64| Duration::from_secs_f64((t - unix).max(0.0).min(365.0 * 86400.0));
     let retry = r.headers.get("retry-after").map(|s| {
         s.parse::<u64>().ok().map(|n| Duration::from_secs(n.min(365 * 86400)))
@@ -754,6 +781,31 @@ mod tests {
             let h = c.history(1, None, None).to_value();
             assert_eq!(h["page"]["scope"], scope); assert_eq!(h["page"]["releaseCount"], count);
         }
+    }
+
+    #[test]
+    fn platform_observations_are_coherent_immutable_and_cache_only() {
+        let (c, _, _) = checker(Arc::new(|| panic!("observations must not fetch")));
+        c.finish(found("1.2.3")); let old = c.observation();
+        std::thread::scope(|scope| {
+            for _ in 0..8 { let c = c.clone(); scope.spawn(move || { for _ in 0..100 {
+                let o = c.observation(); assert_eq!(o.snapshot_id, o.status.history.snapshot_id);
+                assert_eq!(o.releases.last().unwrap().version, o.status.latest_stable.unwrap().version);
+            } }); }
+            c.finish(found("2.0.0"));
+        });
+        assert_eq!(old.releases[0].version, "1.2.3"); assert_eq!(old.status.latest_stable.unwrap().version, "1.2.3");
+        let current = c.observation(); assert_ne!(old.snapshot_id, current.snapshot_id);
+        c.finish(Err(failure("network", "fixture failed"))); let failed = c.observation();
+        assert_eq!(failed.snapshot_id, current.snapshot_id); assert_eq!(failed.releases[0].version, "2.0.0"); assert_eq!(failed.status.freshness, "stale");
+    }
+
+    #[test]
+    fn earlier_page_retry_instructions_keep_the_existing_error_classification() {
+        let mut first = response(vec![], Some("https://api.github.com/repos/TrunkRecorder/trunk-recorder-pro/releases?per_page=100&page=2"));
+        first.headers.insert("retry-after".into(), "5".into());
+        let mut second = response(vec![], None); second.status = 403;
+        let error = scan(vec![first, second]).err().unwrap(); assert_eq!(error.kind, "rateLimited"); assert_eq!(error.wait, Duration::from_secs(5));
     }
 
     /// Optional real-network coverage, never required by the offline suite.
