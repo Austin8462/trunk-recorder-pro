@@ -87,7 +87,7 @@ function Page({ view }: { view: View }) {
     case "events":
       return <EventsPage />;
     case "listen":
-      return <ListenPage />;
+      return <ListenPage tab={s.path[0] === "calls" || s.path[0] === "talkgroups" ? s.path[0] : undefined} />;
     case "plugin":
       return can("plugins") ? <PluginPage id={s.path[0] ?? ""} /> : null;
     case "plugins":

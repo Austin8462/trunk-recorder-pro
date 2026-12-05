@@ -12,6 +12,8 @@ import { migrateSelection } from "./migrate.ts";
 import { withProduct } from "./products.ts";
 import { systemOf, type CallEntry } from "./protocol.ts";
 import type { RadioRef } from "./units.ts";
+import { readListenStorage, writeListenStorage } from "./listenStorage.ts";
+import { PRESET_MAX, PRESET_KEYS_MAX, presetNameProblem, readPresets, selectionForPreset, selectionKeys, talkgroupOn, type ListenPreset } from "./listenPresets.ts";
 
 /** What to hear, kept in this browser. Talkgroups are `<system>:<talkgroup>`. */
 export interface Selection {
@@ -19,6 +21,8 @@ export interface Selection {
   offSystems: string[];
   /** Talkgroups switched off (any not here is on, new ones too). */
   offTalkgroups: string[];
+  /** An exact selection: later talkgroups stay off until explicitly added. Absent: legacy open selection. */
+  onlyTalkgroups?: string[];
   /** Only this system (talkgroup null), or this talkgroup, for now. */
   hold: { system: string; talkgroup: number | null } | null;
   /** Talkgroups avoided: until when (Unix ms; 0 = until let go). */
@@ -52,6 +56,10 @@ export interface ListenState {
   /** Why the store couldn't look a radio up (its radio index off: Setup → Data), as it said. */
   radioError: string | null;
   sel: Selection;
+  presets: ListenPreset[];
+  activePreset: string | null;
+  undo: { sel: Selection; activePreset: string | null } | null;
+  storageWarning: boolean;
 }
 
 const SEL_KEY = "trp.listen";
@@ -60,13 +68,9 @@ const PLAYED_MAX = 5;
 const CALLS_MAX = 5000;
 export const OLDER_PAGE = 200;
 
-function loadSelection(): Selection {
-  try {
-    return readSelection(JSON.parse(localStorage.getItem(SEL_KEY) ?? "null"));
-  } catch {
-    return readSelection(null);
-  }
-}
+const PRESETS_KEY = "trp.listen.presets";
+const ACTIVE_KEY = "trp.listen.active";
+const keptPresets = readPresets(readListenStorage("localStorage", PRESETS_KEY));
 
 /** A selection as this browser kept it (any version's), or none. */
 export function readSelection(kept: unknown): Selection {
@@ -77,6 +81,7 @@ export function readSelection(kept: unknown): Selection {
   return {
     offSystems: strings(v.offSystems).map(name),
     offTalkgroups: strings(v.offTalkgroups).map(key),
+    ...(Array.isArray(v.onlyTalkgroups) ? { onlyTalkgroups: strings(v.onlyTalkgroups).map(key) } : {}),
     hold: v.hold && typeof v.hold.system === "string" ? { system: name(v.hold.system), talkgroup: typeof v.hold.talkgroup === "number" ? v.hold.talkgroup : null } : null,
     avoid: v.avoid && typeof v.avoid === "object" ? Object.fromEntries(Object.entries(v.avoid).map(([k, t]) => [key(k), t])) : {},
   };
@@ -99,7 +104,14 @@ let state: ListenState = {
   radioCursors: {},
   loadingRadios: false,
   radioError: null,
-  sel: loadSelection(),
+  sel: readSelection(readListenStorage("localStorage", SEL_KEY)),
+  presets: keptPresets.presets,
+  activePreset: (() => {
+    const id = readListenStorage("sessionStorage", ACTIVE_KEY);
+    return keptPresets.presets.some((p) => p.id === id) ? id as string : null;
+  })(),
+  undo: null,
+  storageWarning: false,
 };
 
 const listeners = new Set<() => void>();
@@ -154,18 +166,76 @@ export function selected(sel: Selection, c: CallEntry, now = Date.now()): boolea
   if (sel.offSystems.includes(system)) return false;
   return talkgroupsOf(c).some((tg) => {
     const k = tgKey(system, tg);
-    return !sel.offTalkgroups.includes(k) && !avoided(sel, k, now);
+    return talkgroupOn(sel, k) && !avoided(sel, k, now);
   });
 }
 
-function setSelection(sel: Selection): void {
-  try {
-    localStorage.setItem(SEL_KEY, JSON.stringify(sel));
-  } catch {
-    /* not kept; still used this session */
-  }
-  // What's queued follows the selection.
-  set({ sel, queue: state.queue.filter((c) => wanted(sel, c)) });
+function latestPresets(): ListenPreset[] {
+  const raw = readListenStorage("localStorage", PRESETS_KEY) as { version?: unknown } | null;
+  return raw?.version === 1 ? readPresets(raw).presets : state.presets;
+}
+
+function keepPresets(): boolean {
+  return writeListenStorage("localStorage", PRESETS_KEY, { version: 1, presets: state.presets });
+}
+
+function setSelection(sel: Selection, activePreset = state.activePreset, remember = true): void {
+  const kept = writeListenStorage("localStorage", SEL_KEY, sel);
+  const undo = remember ? { sel: state.sel, activePreset: state.activePreset } : null;
+  set({ sel, activePreset, undo, queue: state.queue.filter((c) => wanted(sel, c)), storageWarning: state.storageWarning || !kept });
+  if (!writeListenStorage("sessionStorage", ACTIVE_KEY, activePreset)) set({ storageWarning: true });
+}
+
+/** Undo selection only: discarded queued calls are not replayed. */
+export function undoSelection(): void {
+  const previous = state.undo;
+  if (previous) setSelection(previous.sel, state.presets.some((p) => p.id === previous.activePreset) ? previous.activePreset : null, false);
+}
+
+export function createPreset(name: string, known: string[]): string | null {
+  const presets = latestPresets();
+  const problem = presetNameProblem(name, presets);
+  if (problem) return problem;
+  if (presets.length >= PRESET_MAX) return `Keep at most ${PRESET_MAX} saved selections.`;
+  const keys = selectionKeys(state.sel, known);
+  if (keys.length > PRESET_KEYS_MAX) return `Keep at most ${PRESET_KEYS_MAX} talkgroups in one saved selection.`;
+  const id = [...crypto.getRandomValues(new Uint8Array(12))].map((n) => n.toString(16).padStart(2, "0")).join("");
+  set({ presets: [...presets, { id, name: name.trim(), keys }] });
+  setSelection({ ...state.sel, onlyTalkgroups: keys }, id);
+  if (!keepPresets()) set({ storageWarning: true });
+  return null;
+}
+
+export function applyPreset(id: string): void {
+  const preset = state.presets.find((p) => p.id === id);
+  if (preset) setSelection(selectionForPreset(state.sel, preset), id);
+}
+
+export function updatePreset(known: string[]): string | null {
+  const presets = latestPresets();
+  if (!presets.some((p) => p.id === state.activePreset)) return "Choose an available saved selection first.";
+  const keys = selectionKeys(state.sel, known);
+  if (keys.length > PRESET_KEYS_MAX) return `Keep at most ${PRESET_KEYS_MAX} talkgroups in one saved selection.`;
+  set({ presets: presets.map((p) => p.id === state.activePreset ? { ...p, keys } : p) });
+  setSelection({ ...state.sel, onlyTalkgroups: keys });
+  if (!keepPresets()) set({ storageWarning: true });
+  return null;
+}
+
+export function renamePreset(id: string, name: string): string | null {
+  const presets = latestPresets();
+  const problem = presetNameProblem(name, presets, id);
+  if (problem) return problem;
+  if (!presets.some((p) => p.id === id)) return "That saved selection is no longer available.";
+  set({ presets: presets.map((p) => p.id === id ? { ...p, name: name.trim() } : p) });
+  if (!keepPresets()) set({ storageWarning: true });
+  return null;
+}
+
+export function deletePreset(id: string): void {
+  set({ presets: latestPresets().filter((p) => p.id !== id), activePreset: state.activePreset === id ? null : state.activePreset });
+  writeListenStorage("sessionStorage", ACTIVE_KEY, state.activePreset);
+  if (!keepPresets()) set({ storageWarning: true });
 }
 
 /** Switch a system on or off. */
@@ -191,12 +261,16 @@ export function setTalkgroupsOn(keys: string[], on: boolean, known: string[] = [
   off = [...new Set([...off, ...others])];
   // Switched on is heard: an avoid on it goes too.
   const avoid = Object.fromEntries(Object.entries(state.sel.avoid).filter(([k]) => !drop.has(k)));
-  setSelection({ ...state.sel, offSystems: state.sel.offSystems.filter((x) => !waking.has(x)), offTalkgroups: off, avoid });
+  setSelection({ ...state.sel, offSystems: state.sel.offSystems.filter((x) => !waking.has(x)), offTalkgroups: off, avoid,
+    ...(state.sel.onlyTalkgroups ? { onlyTalkgroups: [...new Set([...state.sel.onlyTalkgroups, ...keys])] } : {}) });
 }
 
 /** Everything on (or every listed system and talkgroup off). */
 export function setAll(on: boolean, systems: string[], keys: string[]): void {
-  setSelection({ ...state.sel, offSystems: on ? [] : systems, offTalkgroups: on ? [] : keys });
+  const sel = { ...state.sel, offSystems: on ? [] : systems, offTalkgroups: on ? [] : keys };
+  if (on) delete sel.onlyTalkgroups;
+  else sel.onlyTalkgroups = [];
+  setSelection(sel);
 }
 
 /** The call the buttons act on: the one playing, else the last played. */
@@ -437,4 +511,13 @@ onRecorderMessage((m) => {
 // Live audio switched on on a Radio system page: the feed stops (one sound at a time).
 subscribe(() => {
   if (snapshot().listen && state.feed) setFeed(false);
+});
+
+
+// Names may be shared across browser tabs; applying one never changes another
+// tab's active selection or audio. Read latest data again before each edit.
+addEventListener("storage", (event) => {
+  if (event.key !== PRESETS_KEY && event.key !== null) return;
+  const presets = readPresets(readListenStorage("localStorage", PRESETS_KEY)).presets;
+  set({ presets, activePreset: presets.some((p) => p.id === state.activePreset) ? state.activePreset : null });
 });

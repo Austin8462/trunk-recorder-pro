@@ -12,6 +12,8 @@ import type { AdjacentSite, CallView, Channel, DroppedCall, ClockInfo, Config, E
 import { DecodePage, SiteIdentityLine } from "./Decode.tsx";
 import { WatchedSites } from "./Systems.tsx";
 import { Overview } from "./Overview.tsx";
+import { ListenPage } from "./Listen.tsx";
+import { rememberListenPreferences } from "../listenPreferences.ts";
 import { EventFeed, EventsPage, eventRows, eventsCsv, eventText, lasted } from "./Events.tsx";
 import { OriginNote, RadioPage, TalkgroupNamesEditor } from "./Radio.tsx";
 import { ToneTable } from "./Tones.tsx";
@@ -1065,4 +1067,19 @@ test("History spans: a week from memory or files; further as the store keeps the
   assert.equal(spans(store), "1h 24h 7d 30d 90d 1y", "a year by default");
   assert.equal(spans({ ...store, backend: "postgres", statsDays: 90 }), "1h 24h 7d 30d 90d");
   assert.equal(spans({ ...store, statsDays: 0 }), "1h 24h 7d 30d 90d 1y", "0: all of it");
+});
+
+
+test("Listen retains its searches, displays saved selections, and an explicit tab wins", () => {
+  running(defaultConfig(), []);
+  rememberListenPreferences({ onlySelected: false, callsSearch: "EMS", talkgroupsSearch: "Fire", tab: "calls" });
+  const calls = renderToString(<ListenPage />);
+  assert.match(calls, /value="EMS"/);
+  assert.match(calls, /Clear view filters/);
+  rememberListenPreferences({ tab: "talkgroups" });
+  const groups = renderToString(<ListenPage />);
+  assert.match(groups, /value="Fire"/);
+  assert.match(groups, /Saved selections/);
+  assert.match(groups, /Select .*matches/);
+  assert.match(renderToString(<ListenPage tab="calls" />), /value="EMS"/);
 });

@@ -5,6 +5,11 @@ under `## [<version>]` when the tag `v<version>` is pushed).
 
 ## [Unreleased]
 
+- **Listen:** checkbox preferences survive refresh; each browser tab remembers its Listen tab, searches and
+  list positions. Exact named selections provide quick swapping, management, a Modified indicator, Update
+  saved and Undo selection. Search results can be selected together; Clear view filters leaves listening
+  choices alone. Exact selections and All off exclude future talkgroups until explicitly selected.
+
 ## [0.6.4] — 2026-12-05
 
 A fix for P25 control channels next to a much stronger channel, which on fast radios (Airspy, SDRplay, HackRF at

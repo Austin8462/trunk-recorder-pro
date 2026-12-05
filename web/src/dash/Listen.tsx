@@ -2,10 +2,10 @@
 // (live feed, hold, avoid, pause, replay, skip), the recent calls to pick
 // from, and which systems and talkgroups to hear. See listen.ts.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { formatMhz, systemColor } from "../config.ts";
 import { Info } from "../charts.tsx";
-import { downloadCall, useSelect, web, type AppState } from "../controller.ts";
+import { downloadCall, setView, useSelect, web, type AppState } from "../controller.ts";
 import {
   avoid,
   avoided,
@@ -40,6 +40,9 @@ import { BrowserStorage } from "../web/BrowserStorage.tsx";
 import { signalNames, SignalChips } from "../Signals.tsx";
 import { aliasOf, AirTg, unitIdOf } from "./Calls.tsx";
 import { CallQuality } from "./CallQuality.tsx";
+import { ListenSelections } from "./ListenSelections.tsx";
+import { rememberListenPreferences, useListenPreferences, useListenScroll } from "../listenPreferences.ts";
+import { talkgroupOn } from "../listenPresets.ts";
 import { Products } from "./Products.tsx";
 import { productsText } from "../products.ts";
 
@@ -319,9 +322,11 @@ function NoAudio({ config }: { config: Config | null }) {
 
 function CallList({ s }: { s: ListenState }) {
   const l = useListen((x) => ({ calls: x.calls, found: x.found, radioCursors: x.radioCursors, loadingRadios: x.loadingRadios, radioError: x.radioError, sel: x.sel, queue: x.queue, playing: x.playing, loadingOlder: x.loadingOlder, moreOlder: x.moreOlder }));
-  const [onlySelected, setOnlySelected] = useState(true);
-  const [onlySignals, setOnlySignals] = useState(false);
-  const [filter, setFilter] = useState("");
+  const { onlySelected, onlySignals, callsSearch: filter } = useListenPreferences();
+  const setOnlySelected = (onlySelected: boolean) => rememberListenPreferences({ onlySelected });
+  const setOnlySignals = (onlySignals: boolean) => rememberListenPreferences({ onlySignals });
+  const setFilter = (callsSearch: string) => rememberListenPreferences({ callsSearch });
+  const list = useRef<HTMLUListElement>(null);
   const f = filter.trim().toLowerCase();
   // The radios the filter names: their calls are looked up in the call store too, not only among those loaded.
   const named = useMemo(() => radiosNamed(f, s.unitNames, s.units, s.mdcUnits), [f, s.unitNames, s.units, s.mdcUnits]);
@@ -346,6 +351,11 @@ function CallList({ s }: { s: ListenState }) {
         (!f || callMatches(s, c, f)),
     );
   }, [all, l.sel, onlySelected, onlySignals, signals, f, s.config, s.units, s.mdcUnits, s.unitNames]);
+  useListenScroll("calls", rows.length, list);
+  const restrictions = [f ? `Search: ${filter}` : "", onlySignals && signals ? "Signals only" : "",
+    onlySelected && (l.sel.onlyTalkgroups || l.sel.offSystems.length || l.sel.offTalkgroups.length) ? "Selected talkgroups" : "",
+    onlySelected && l.sel.hold ? `Holding ${l.sel.hold.system}` : "",
+    onlySelected && Object.keys(l.sel.avoid).some((k) => avoided(l.sel, k)) ? "Avoids active" : ""].filter(Boolean);
   const oldest = (searching ? rows : l.calls).at(-1)?.record.start_time_ms;
   const moreFound = named.radios.some((r) => l.radioCursors[radioKey(r)] !== null);
   const radioLabel = (r: RadioRef) => (r.system ? `${aliasOf(s, r.system, r.unit) ?? unitIdOf(s, r.system, r.unit)} (${r.system})` : `radio ${r.unit}`);
@@ -364,6 +374,10 @@ function CallList({ s }: { s: ListenState }) {
           </label>
         )}
       </div>
+      {restrictions.length > 0 && <div className="row small muted listen-filter-summary">
+        <span>{restrictions.join(" · ")}</span><span className="spacer" />
+        <button className="btn ghost small" onClick={() => rememberListenPreferences({ callsSearch: "", onlySelected: false, onlySignals: false })}>Clear view filters</button>
+      </div>}
       {(searching || named.over > 0) && (
         <p className="muted small listen-found">
           {!searching
@@ -376,7 +390,7 @@ function CallList({ s }: { s: ListenState }) {
       {rows.length === 0 ? (
         <p className="empty">{l.calls.length ? "No calls match." : "No recorded calls yet."}</p>
       ) : (
-        <ul className="listen-calls">
+        <ul className="listen-calls" ref={list}>
           {rows.slice(0, 500).map((c) => {
             const playing = l.playing?.path === c.path;
             return (
@@ -430,7 +444,7 @@ function CallList({ s }: { s: ListenState }) {
 
 /** On, off or some, for a set of talkgroups. */
 function share(sel: Selection, tgs: Tg[]): "on" | "off" | "some" {
-  const on = tgs.filter((t) => !sel.offSystems.includes(t.system) && !sel.offTalkgroups.includes(t.key)).length;
+  const on = tgs.filter((t) => talkgroupOn(sel, t.key)).length;
   return on === tgs.length ? "on" : on === 0 ? "off" : "some";
 }
 
@@ -464,12 +478,15 @@ function Chips({ title, by, sel, tgs, known }: { title: string; by: (t: Tg) => s
 export function Talkgroups({ s }: { s: ListenState }) {
   const l = useListen((x) => ({ calls: x.calls, sel: x.sel }));
   const cat = useMemo(() => catalog(s, l.calls), [s.config, s.talkgroups, l.calls]);
-  const [filter, setFilter] = useState("");
+  const { talkgroupsSearch: filter } = useListenPreferences();
+  const setFilter = (talkgroupsSearch: string) => rememberListenPreferences({ talkgroupsSearch });
   const all = useMemo(() => [...cat.values()].flat(), [cat]);
   const known = useMemo(() => all.map((t) => t.key), [all]);
   const f = filter.trim().toLowerCase();
   const match = (t: Tg) => !f || String(t.talkgroup).includes(f) || `${t.alphaTag} ${t.description} ${t.tag} ${t.group}`.toLowerCase().includes(f);
   const sel = l.sel;
+  const matching = all.filter(match).map((t) => t.key);
+  useListenScroll("talkgroups", all.length);
   const now = Date.now();
   const avoids = Object.entries(sel.avoid).filter(([k]) => avoided(sel, k, now));
   const name = (k: string) => {
@@ -488,6 +505,11 @@ export function Talkgroups({ s }: { s: ListenState }) {
           All off
         </button>
       </div>
+      {f && <div className="row listen-tools">
+        <button className="btn ghost small" disabled={!matching.length} onClick={() => setTalkgroupsOn(matching, true, known)}>Select {matching.length} matches</button>
+        <button className="btn ghost small" disabled={!matching.length} onClick={() => setTalkgroupsOn(matching, false, known)}>Deselect {matching.length} matches</button>
+      </div>}
+      <ListenSelections known={known} connected={s.connected} />
       {sel.hold && (
         <div className="banner subtle">
           <span title="Only it plays">
@@ -527,13 +549,13 @@ export function Talkgroups({ s }: { s: ListenState }) {
               <b>{system}</b>
               {sites > 1 && <span className="chip small" title="A call plays whichever site it was kept from">{sites} sites</span>}
               <span className="muted small">
-                <b>{sysOn ? tgs.filter((t) => !sel.offTalkgroups.includes(t.key)).length : 0}</b> of {tgs.length} talkgroups
+                <b>{sysOn ? tgs.filter((t) => talkgroupOn(sel, t.key)).length : 0}</b> of {tgs.length} talkgroups
               </span>
             </label>
             <div className="tg-grid">
               {shown.map((t) => {
                 // (Ticked: heard. A system that's off has none; ticking one brings it back.)
-                const on = sysOn && !sel.offTalkgroups.includes(t.key);
+                const on = talkgroupOn(sel, t.key);
                 return (
                   <label key={t.key} className={`tg-cell${avoided(sel, t.key, now) ? " avoided" : ""}`} title={[t.description, t.tag, t.group].filter(Boolean).join(" · ")}>
                     <input type="checkbox" checked={on} onChange={(e) => setTalkgroupsOn([t.key], e.target.checked, known)} />
@@ -551,10 +573,13 @@ export function Talkgroups({ s }: { s: ListenState }) {
 }
 
 /** `tab`: the side panel's tab to open on (the calls). */
-export function ListenPage({ tab: first = "calls" }: { tab?: "calls" | "talkgroups" } = {}) {
+export function ListenPage({ tab: first }: { tab?: "calls" | "talkgroups" } = {}) {
   const s: ListenState = useSelect((x) => ({ connected: x.connected, config: x.config, units: x.units, mdcUnits: x.mdcUnits, unitNames: x.unitNames, talkgroups: x.talkgroups }));
-  const [tab, setTab] = useState<"calls" | "talkgroups">(first);
-  const off = useListen((x) => x.sel.offSystems.length + x.sel.offTalkgroups.length);
+  const prefs = useListenPreferences();
+  const tab = first ?? prefs.tab;
+  const setTab = (tab: "calls" | "talkgroups") => { rememberListenPreferences({ tab }); setView("listen", tab); };
+  useEffect(() => { if (first) rememberListenPreferences({ tab: first }); }, [first]);
+  const off = useListen((x) => x.sel.offSystems.length + x.sel.offTalkgroups.length + (x.sel.onlyTalkgroups ? 1 : 0));
   return (
     <div className="listen">
       <Scanner s={s} />

@@ -164,6 +164,37 @@ turn them off.
 What you pick, holds and avoids are kept in this browser, so another browser (or another
 computer) has its own.
 
+### Remembered preferences and saved selections
+
+The Calls tab remembers **Selected talkgroups only** and **Signals only** in this browser for
+this recorder's address. Its existing search and the Talkgroups search, the active tab and
+list positions survive refresh and navigation within each browser tab's session. Other open
+tabs keep their own views. An explicit `#/listen/calls` or `#/listen/talkgroups` address takes
+priority over the remembered tab. Scroll restoration is best-effort when the available calls
+or talkgroups have changed. The scanner and existing searches stay in their usual places.
+
+A short summary appears when filters restrict the Calls view. **Clear view filters** clears
+its search and display checkboxes; your listening selection stays. The Talkgroups search adds
+**Select matches** and **Deselect matches**, affecting only its results. **All on** and **All off**
+apply to every listed system and talkgroup, including hidden search results.
+
+Under **Saved selections**, choose **Save selection…** to name the exact system/talkgroup
+choices made with the checkboxes. Applying a name replaces those choices, releases Hold, and
+keeps Avoids active. Hold and timed/permanent Avoids are not stored in the preset. A new
+talkgroup or system stays excluded from an exact selection until you select it explicitly.
+Temporarily unavailable saved talkgroups are kept; **All on** returns to an open selection
+that also includes future talkgroups. **All off** keeps future talkgroups off too.
+
+Changed choices show **Modified**. **Update saved** keeps them under the current name;
+**Save selection…** makes another name. **Manage…** renames or deletes a saved selection;
+deleting a name leaves the current listening choices. **Undo selection** restores the last
+selection change, without replaying calls discarded from the queue. Keep up to 32 named
+selections, with at most 20,000 talkgroups and a 64-character name in each.
+
+These choices and names live in this browser for this site, not in the recorder's configuration
+or a synchronized account. Clearing site data removes them. With browser storage blocked or
+full, the scanner still works in memory; failed selection saves show a warning.
+
 ## Events
 
 The **Lately** card on the Overview lists notable things as they happen, newest first, with a
