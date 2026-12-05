@@ -13,10 +13,13 @@ class Socket {
   onmessage: ((ev: { data: string }) => void) | null = null;
   onclose: (() => void) | null = null;
   closed = false;
+  readyState = 0;
+  static OPEN = 1;
+  sent: string[] = [];
   constructor() {
     sockets.push(this);
   }
-  send(): void {}
+  send(s: string): void { this.sent.push(s); }
   close(): void {
     this.closed = true;
   }
@@ -104,5 +107,68 @@ test("a reconnected connection measures its lag afresh: the old one's least isn'
   }
   assert.ok(!second.ws.closed, "no reconnecting over and over");
   assert.equal(seen.length, 6);
+  tr.close();
+});
+
+
+test("closed retries are cancelled, retry-now owns one socket, and stale socket events are ignored", (t) => {
+  (globalThis as Record<string, unknown>).WebSocket = Socket;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const tr = new WsTransport("ws://test");
+  const old = sockets.at(-1)!;
+  old.onclose!();
+  const count = sockets.length;
+  tr.close();
+  t.mock.timers.tick(30_000);
+  assert.equal(sockets.length, count, "deliberate Quit stays closed");
+  tr.reconnect();
+  const current = sockets.at(-1)!;
+  assert.notEqual(current, old);
+  old.onclose!();
+  t.mock.timers.tick(30_000);
+  assert.equal(sockets.at(-1), current, "old callbacks cannot replace the new socket");
+  tr.close();
+});
+
+test("disconnected commands are never replayed after a connection opens", () => {
+  (globalThis as Record<string, unknown>).WebSocket = Socket;
+  const tr = new WsTransport("ws://test");
+  tr.send({ type: "start" });
+  const first = sockets.at(-1)!;
+  first.readyState = Socket.OPEN;
+  first.onopen!();
+  assert.deepEqual(first.sent, []);
+  tr.send({ type: "start" });
+  assert.deepEqual(first.sent, [], "opening the socket is not an authoritative greeting");
+  first.onmessage!({ data: JSON.stringify({ type: "hello" }) });
+  tr.send({ type: "subscribe", topics: [] });
+  assert.equal(first.sent.length, 1, "current connected actions still send");
+  first.onmessage!({ data: JSON.stringify({ type: "quit", reconnect: true }) });
+  tr.send({ type: "start" });
+  assert.equal(first.sent.length, 1, "the shutdown greeting blocks writes before the socket closes");
+  first.onclose!();
+  tr.send({ type: "quit" });
+  tr.reconnect();
+  const second = sockets.at(-1)!;
+  second.readyState = Socket.OPEN;
+  second.onopen!();
+  assert.deepEqual(second.sent, [], "no stale Quit or Start");
+  tr.close();
+});
+
+test("repeated failures use bounded backoff and a single retry at a time", (t) => {
+  (globalThis as Record<string, unknown>).WebSocket = Socket;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const tr = new WsTransport("ws://test");
+  for (const delay of [500, 1000, 2000, 4000, 5000, 5000]) {
+    const before = sockets.length;
+    const ws = sockets.at(-1)!;
+    ws.onclose!();
+    ws.onclose!();
+    t.mock.timers.tick(delay - 1);
+    assert.equal(sockets.length, before);
+    t.mock.timers.tick(1);
+    assert.equal(sockets.length, before + 1);
+  }
   tr.close();
 });

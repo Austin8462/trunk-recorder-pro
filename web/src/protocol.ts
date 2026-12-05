@@ -2992,7 +2992,8 @@ export type FromRecorder =
   | { type: "dataCompacted"; id: number; beforeBytes: number; afterBytes: number; error?: string }
   /** Answers createToken, to that connection alone: the new user's access token's `secret`, shown this once (the config keeps its hash); `error`: it wasn't made. */
   | { type: "tokenCreated"; id: number; name: string; secret?: string; error?: string }
-  | { type: "quit" };
+  /** Server stopping: true permits retry after an OS/service stop; false or absent is deliberate Quit. */
+  | { type: "quit"; reconnect?: boolean };
 
 export type ToRecorder =
   /** The whole config, edited from `version` (the last `config` message's): refused when the config has changed since. */

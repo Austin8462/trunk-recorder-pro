@@ -286,7 +286,7 @@ if (audio) {
 }
 
 export function setFeed(on: boolean): void {
-  if (on === state.feed) return;
+  if (on && state.feed) return;
   if (!on) {
     token++;
     audio?.pause();
@@ -436,5 +436,5 @@ onRecorderMessage((m) => {
 
 // Live audio switched on on a Radio system page: the feed stops (one sound at a time).
 subscribe(() => {
-  if (snapshot().listen && state.feed) setFeed(false);
+  if ((!snapshot().connected && (state.feed || state.playing || state.queue.length)) || (snapshot().listen && state.feed)) setFeed(false);
 });

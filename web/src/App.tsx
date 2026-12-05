@@ -12,6 +12,7 @@ import { PluginPage, PluginsPage, usePluginPages } from "./Plugins.tsx";
 import { Setup, WaitingPill } from "./Setup.tsx";
 import { SignedInAs } from "./Passkeys.tsx";
 import { Light } from "./charts.tsx";
+import { Recovery } from "./Recovery.tsx";
 import { ListenPage } from "./dash/Listen.tsx";
 import { pageHealth, type Health } from "./dash/data.ts";
 import { Overview } from "./dash/Overview.tsx";
@@ -106,6 +107,7 @@ export function App() {
   useTopic("product");
   const s0 = useSelect((x) => ({
     connected: x.connected,
+    connection: x.connection,
     quit: x.quit,
     restartNeeded: x.restartNeeded,
     phase: x.phase,
@@ -144,17 +146,7 @@ export function App() {
     if (edit && s.phase === "idle" && guideWanted(s.config) && !ARRIVED_TO_IMPORT) openGuide("start");
   }, [s.config, s.connected, s.access]);
 
-  if (s.quit) {
-    return (
-      <div className="app">
-        <div className="quit-screen">
-          <span className="logo" aria-hidden="true" />
-          <h1>Trunk Recorder Pro has quit</h1>
-          <p className="muted">Recording stopped; calls in progress were saved.</p>
-        </div>
-      </div>
-    );
-  }
+  if (s.quit || (!web && s.connection !== "ready")) return <Recovery />;
 
   return (
     <div className="shell">

@@ -103,6 +103,8 @@ import { withProduct } from "./products.ts";
 
 export interface AppState {
   connected: boolean;
+  connection: "connecting" | "waiting" | "syncing" | "ready" | "quit";
+  disconnectedAt: number | null;
   /** The recorder was told to quit (desktop app). */
   quit: boolean;
   version: string;
@@ -264,6 +266,8 @@ const COUNTS_KEY = "trp.countsReset";
 
 let state: AppState = {
   connected: false,
+  connection: "connecting",
+  disconnectedAt: Date.now(),
   quit: false,
   version: "",
   platform: "",
@@ -435,12 +439,29 @@ export function onRecorderMessage(f: (m: FromRecorder) => void): void {
   messageHooks.add(f);
 }
 
+// Draft fields can commit on unmount. Once interrupted, ignore these writes
+// until the fresh greeting, so showing recovery cannot schedule a later save.
+let connectionInterrupted = false;
 transport.onConnection = (connected) => {
-  set({ connected, ...(connected ? {} : { phase: "idle" as Phase }) });
-  if (!connected) return void signedOut();
+  if (!connected) {
+    connectionInterrupted = true;
+    const unsaved = !!pendingConfig || saving || queued || unanswered.length > 0 || [...wholeSent.values()].some((n) => n > 0);
+    if (pendingConfig) clearTimeout(pendingConfig);
+    pendingConfig = null;
+    saving = queued = false;
+    unanswered = [];
+    wholeSent.clear();
+    movedNames.clear();
+    forgottenNames.clear();
+    player.stop();
+    set({ connected: false, connection: state.quit ? "quit" : "waiting", disconnectedAt: state.disconnectedAt ?? Date.now(), phase: "idle", listen: false,
+      ...(unsaved ? { saveStatus: "failed", saveError: "Connection lost before saving was confirmed. Review the recorder's current settings before editing again." } : {}) });
+    return void signedOut();
+  }
+  set({ connected: true, connection: "syncing" });
   // A new connection's greeting says how things are, from nothing: what
-  // collects (events, files by system) starts over, an edit awaiting an
-  // answer won't get one (a talkgroup edit's is sent again: "hello").
+  // collects (events, files by system) starts over. Unconfirmed writes
+  // were cleared at disconnect and need review, never automatic replay.
   saving = queued = false;
   wholeSent.clear();
   set({ events: [], talkgroups: {}, unitNames: {}, units: {}, mdcUnits: {} });
@@ -478,13 +499,11 @@ function take(m: FromRecorder): void {
   switch (m.type) {
     // The greeting's end: everything before it said how things are now.
     case "hello":
-      set({ version: m.version, platform: m.platform, configPath: m.configPath, surveyBands: m.surveyBands, capabilities: m.capabilities, access: m.access, user: m.user ?? null });
+      connectionInterrupted = false;
+      set({ connection: "ready", disconnectedAt: null, quit: false, version: m.version, platform: m.platform, configPath: m.configPath, surveyBands: m.surveyBands, capabilities: m.capabilities, access: m.access, user: m.user ?? null });
       void refreshSession();
-      if (state.listen) transport.send({ type: "listen", on: true, system: state.listenSystem, talkgroup: state.listenTalkgroup });
       // (A new connection: it watches nothing until told.)
       sendTopics(true);
-      // Edits not answered before the connection dropped: sent again (shown meanwhile).
-      for (const u of unanswered) sendNameEdit(u);
       break;
     case "state":
       set({ phase: m.phase, runError: m.error, ended: m.ended, restartNeeded: m.restartNeeded, ...(m.phase === "starting" ? { calls: [], dropped: [], log: {}, status: null, sources: [], spectra: [], rfDetail: {}, decodeDetail: {} } : {}) });
@@ -680,9 +699,11 @@ function take(m: FromRecorder): void {
       break;
     }
     case "quit":
-      player.stop();
-      transport.close?.();
-      set({ quit: true, connected: false, phase: "idle" });
+      transport.onConnection(false);
+      if (m.reconnect !== true) {
+        transport.close?.();
+        set({ quit: true, connection: "quit" });
+      }
       break;
   }
 }
@@ -1100,6 +1121,7 @@ function withUnanswered<L extends NameList>(list: L, system: string, rows: NameR
 
 /** Make edit `e`: shown at once, sent as the row's edit alone, the recorder's copy edited the same way. */
 function editName(e: NameEdit): void {
+  if (connectionInterrupted) return;
   unanswered.push(e);
   const rows = withNameEdit(state[e.list][e.system] ?? [], e, editedNow());
   set({ [e.list]: withList<unknown>(state[e.list], e.system, rows), saveStatus: "saving", saveError: null } as Partial<AppState>);
@@ -1127,6 +1149,7 @@ function namesTold<L extends NameList>(list: L, system: string, rows: NameRows[L
 
 /** System `system`'s list `list` is now `rows` (`[]`: none), from `from` (none: the rows' own origins): saved on the recorder at once. */
 function setNames<L extends NameList>(list: L, system: string, rows: NameRows[L], from?: OriginFrom): void {
+  if (connectionInterrupted) return;
   const k = sentKey(list, system);
   wholeSent.set(k, (wholeSent.get(k) ?? 0) + 1);
   const had = state[list][system] ?? [];
@@ -1288,6 +1311,7 @@ let queued = false;
 
 /** Send the config as edited: one edit at a time. */
 function sendConfig(): void {
+  if (connectionInterrupted) return;
   if (!state.config) return;
   if (saving) {
     queued = true;
@@ -1324,7 +1348,7 @@ function configSaved(version: number, error: string | undefined): void {
 
 /** Edit the config; saved on the recorder shortly after the last change. */
 export function updateConfig(fn: (c: Config) => void): void {
-  if (!state.config) return;
+  if (!state.config || connectionInterrupted) return;
   const c = structuredClone(state.config);
   fn(c);
   forgetGone(c);
@@ -1401,6 +1425,12 @@ export function downloadText(name: string, text: string, type = "text/csv"): voi
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+/** Retry only the dashboard connection: recording and audio need their own actions. */
+export function retryConnection(): void {
+  set({ quit: false, connection: "waiting", disconnectedAt: state.disconnectedAt ?? Date.now() });
+  transport.reconnect?.();
 }
 
 // ── pages ────────────────────────────────────────────────────────────────────

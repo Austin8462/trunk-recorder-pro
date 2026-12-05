@@ -1617,3 +1617,13 @@ table.taps tr.auto td { color: var(--muted); }
 .fate-dup { color: var(--muted); }
 .fate-lost { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); }
 .products .product-text { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+
+/* Brief reconnects do not flash a full recovery screen. */
+.recovery-pending { padding: 24px; color: var(--muted); }
+.recovery-screen { padding: 24px; text-align: center; }
+.recovery-screen h1 { max-width: 640px; }
+.recovery-screen p { max-width: 480px; }
+.recovery-wave { display: flex; align-items: center; justify-content: center; gap: 6px; height: 54px; color: var(--accent); }
+.recovery-wave span { width: 5px; border-radius: 3px; background: currentColor; animation: recovery-wave 1.6s ease-in-out infinite; }
+@keyframes recovery-wave { 0%, 100% { transform: scaleY(0.45); } 50% { transform: scaleY(1); } }
+@media (prefers-reduced-motion: reduce) { .recovery-wave span { animation: none; } }

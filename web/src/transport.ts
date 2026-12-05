@@ -14,6 +14,8 @@ export interface Transport {
   onConnection: (connected: boolean) => void;
   /** Stop for good (the recorder quit): no more reconnecting. */
   close?(): void;
+  /** Retry now, including after deliberate Quit. Never replays outgoing commands. */
+  reconnect?(): void;
   /** A URL for a recorded file (desktop: the server's /calls/; web: a blob from OPFS). An "m4a" not kept is its WAV. */
   callUrl(path: string, ext: CallExt): Promise<string>;
 }
@@ -40,9 +42,10 @@ export class WsTransport implements Transport {
   onAudio: (chunk: AudioChunk) => void = () => {};
   onConnection: (connected: boolean) => void = () => {};
   private ws: WebSocket | null = null;
-  private queue: ToRecorder[] = [];
+  private retry: ReturnType<typeof setTimeout> | null = null;
   private retryMs = 500;
   private closed = false;
+  private greeted = false;
   /** When the last message came, ms. */
   private lastMessage = 0;
   /** The least a host status has lagged the server's clock on this connection, ms: clock skew and latency. */
@@ -53,16 +56,20 @@ export class WsTransport implements Transport {
   }
 
   private connect(): void {
+    if (this.closed || this.ws) return;
     const ws = new WebSocket(this.url);
+    this.ws = ws;
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
+      if (this.ws !== ws || this.closed) return;
+      this.greeted = false;
       this.retryMs = 500;
       this.lastMessage = 0;
       this.leastLag = Infinity;
       this.onConnection(true);
-      for (const m of this.queue.splice(0)) ws.send(JSON.stringify(m));
     };
     ws.onmessage = (ev) => {
+      if (this.ws !== ws || this.closed) return;
       // A tab that wasn't running is handed everything it missed at once when it wakes, and one
       // slowed in the background takes it in late: either way it'd be shown as if live.
       // Reconnected instead, it's told how things are now.
@@ -76,6 +83,8 @@ export class WsTransport implements Transport {
           this.leastLag = Math.min(this.leastLag, lag);
           if (behind(this.leastLag, lag)) return this.stale(ws);
         }
+        if (m.type === "hello") this.greeted = true;
+        if (m.type === "quit") this.greeted = false;
         this.onMessage(m);
       } else {
         const a = decodeAudioFrame(ev.data as ArrayBuffer);
@@ -83,13 +92,14 @@ export class WsTransport implements Transport {
       }
     };
     ws.onclose = () => {
+      if (this.ws !== ws) return;
       this.ws = null;
       if (this.closed) return;
       this.onConnection(false);
-      setTimeout(() => this.connect(), this.retryMs);
+      this.retry = setTimeout(() => { this.retry = null; this.connect(); }, this.retryMs);
       this.retryMs = Math.min(5000, this.retryMs * 2);
     };
-    this.ws = ws;
+    ws.onerror = () => ws.close();
   }
 
   /** What's coming in on `ws` is old: none of it is shown, and it reconnects. */
@@ -100,12 +110,26 @@ export class WsTransport implements Transport {
 
   close(): void {
     this.closed = true;
-    this.ws?.close();
+    this.greeted = false;
+    if (this.retry) clearTimeout(this.retry);
+    this.retry = null;
+    const ws = this.ws;
+    this.ws = null;
+    ws?.close();
+  }
+
+  reconnect(): void {
+    this.close();
+    this.closed = false;
+    this.retryMs = 500;
+    this.onConnection(false);
+    this.connect();
   }
 
   send(msg: ToRecorder): void {
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
-    else this.queue.push(msg);
+    // Disconnected actions never run later on a fresh connection. The
+    // greeting restores subscriptions from the current page instead.
+    if (!this.closed && this.greeted && this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
   }
 
   async callUrl(path: string, ext: CallExt): Promise<string> {

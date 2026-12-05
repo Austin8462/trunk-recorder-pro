@@ -216,8 +216,10 @@ interface.
 ## Quitting
 
 **Quit** stops recording (calls in progress are saved), stops the app, and shows
-`Trunk Recorder Pro has quit`. If it's recording, it asks first. Ctrl-C in the terminal and
-`SIGTERM` (`systemctl --user stop trunk-pro`) do the same. On macOS the app has no Dock icon, so
+`Trunk Recorder Pro has quit`, with **Reconnect** to resume the dashboard's connection. If it's
+recording, it asks first. Ctrl-C in the terminal and
+`SIGTERM` (`systemctl --user stop trunk-pro`) stop recording and the app too, while allowing
+the dashboard to reconnect when the service returns. On macOS the app has no Dock icon, so
 **Quit** is how you stop it; on Windows, closing the console window does the same.
 
 To start recording again after a restart without touching anything, turn on **Record when the app starts** in Setup → Recording (or start with `--start`).
@@ -244,3 +246,21 @@ may do. See [Interfaces](../interfaces/README.md).
 The browser version (no install) has the same pages except **Plugins**, **Interfaces** and **Platform**, and no
 **Quit**: it records in the tab, keeping the screen awake while it does, and keeps calls in the
 browser. See [In the browser](../install/browser.md).
+
+
+## Reconnecting after a service restart
+
+An open dashboard retries after the recorder service stops or its connection drops. It shows
+**Waiting for recorder…**, then **Updating dashboard…** until the recorder's fresh greeting is
+complete, and returns to the page you were viewing. A longer outage shows the elapsed wait;
+**Retry now** makes an immediate attempt. The waveform respects reduced-motion preferences.
+An unavailable server may be starting or unreachable; the page does not guess which.
+
+Reconnection refreshes the display and its subscriptions. Audio and the Listen live feed stay
+off until you turn them on. Actions attempted while disconnected are not queued for later;
+unconfirmed edits need review against the recorder's current settings. Reconnecting never
+starts recording or radios. A session that has expired must sign in again as usual.
+
+**Quit** remains deliberate: automatic retries stop, and its screen has a **Reconnect** button.
+An older server's Quit notification is handled the same way. Initial navigation to a proxy's
+error page is separate: the dashboard cannot reconnect if it never loaded.

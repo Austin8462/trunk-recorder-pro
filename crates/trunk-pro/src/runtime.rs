@@ -52,14 +52,14 @@ pub enum Out {
     /// to connections listening with `voice` (none: no one is, or analog).
     Audio { short_name: String, tg: u32, frame: Vec<u8>, voice: Option<String> },
     /// The recorder is quitting: every connection is told, then closed.
-    Quit,
+    Quit(String),
 }
 
 impl Out {
     /// `m`, as each kind of connection may hear it.
     pub fn of(m: &ToClient) -> Out {
         match m {
-            ToClient::Quit => Out::Quit,
+            ToClient::Quit { .. } => Out::Quit(m.to_json()),
             ToClient::Config { config, version } => {
                 let listen = ToClient::Config { config: Box::new(crate::access::view::listen_config(config)), version: *version };
                 Out::Split { full: m.to_json(), listen: listen.to_json() }

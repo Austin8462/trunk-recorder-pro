@@ -5291,6 +5291,9 @@
             "type": {
               "type": "string",
               "const": "quit"
+            },
+            "reconnect": {
+              "type": "boolean"
             }
           },
           "required": [

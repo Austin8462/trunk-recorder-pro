@@ -139,12 +139,16 @@ test("Ignore clicked quickly: each click shown at once, sent as its row alone, a
   assert.equal(snapshot().saveStatus, "saved");
 });
 
-test("An Ignore not answered before the connection dropped is sent again, and shown meanwhile", async () => {
+test("an unconfirmed Ignore is not replayed after reconnect; the fresh greeting wins until edited again", async () => {
   connect();
   await sent(() => setTalkgroupIgnore("beta", 2, true));
+  transport.onConnection(false);
   const again = await sent(connect);
-  assert.ok(again.some((m) => m.type === "setTalkgroup" && m.system === "beta" && m.talkgroup === 2 && m.edit.ignore === true));
-  assert.ok(ignored("beta", 2), "over the greeting's talkgroups");
+  assert.ok(!again.some((m) => m.type === "setTalkgroup"), "unconfirmed edits require review");
+  assert.ok(!ignored("beta", 2), "the recorder's current talkgroups replace the old draft");
+  assert.equal(snapshot().saveStatus, "failed");
+  const reviewed = await sent(() => setTalkgroupIgnore("beta", 2, true));
+  assert.ok(reviewed.some((m) => m.type === "setTalkgroup" && m.system === "beta" && m.talkgroup === 2 && m.edit.ignore === true));
   transport.onMessage({ type: "talkgroupEdited", system: "beta", talkgroup: 2, edit: { ignore: true }, origin: BY_HAND });
   assert.equal(snapshot().saveStatus, "saved");
 });

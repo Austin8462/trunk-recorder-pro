@@ -108,14 +108,14 @@ pub async fn serve(ctx: Arc<Ctx>, listener: std::net::TcpListener) -> std::io::R
     tokio::spawn(reopen_log_on_hangup());
     let ctx2 = ctx.clone();
     let shutdown = async move {
-        tokio::select! {
-            _ = ctx2.quit.notified() => {}
-            _ = tokio::signal::ctrl_c() => log::info!("Caught an Exit Signal..."),
-            _ = terminate() => log::info!("Caught an Exit Signal..."),
-        }
+        let reconnect = tokio::select! {
+            _ = ctx2.quit.notified() => false,
+            _ = tokio::signal::ctrl_c() => { log::info!("Caught an Exit Signal..."); true },
+            _ = terminate() => { log::info!("Caught an Exit Signal..."); true },
+        };
         let ctx3 = ctx2.clone();
         let _ = tokio::task::spawn_blocking(move || ctx3.quit()).await;
-        publish(&ctx2.hub, ToClient::Quit);
+        publish(&ctx2.hub, ToClient::Quit { reconnect: Some(reconnect) });
         // Let the sessions deliver it before the connections close.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         crate::interfaces::serve::stop_all(&ctx2);
@@ -1430,7 +1430,7 @@ pub(crate) fn text_for(out: &Out, control: bool) -> Option<String> {
         Out::Text(s) => Some(s.clone()),
         Out::Control(s) => control.then(|| s.clone()),
         Out::Split { full, listen } => Some(if control { full } else { listen }.clone()),
-        Out::Topic { .. } | Out::Audio { .. } | Out::Quit => None,
+        Out::Topic { .. } | Out::Audio { .. } | Out::Quit(_) => None,
     }
 }
 
@@ -1578,9 +1578,9 @@ async fn session(ctx: Arc<Ctx>, mut socket: WebSocket, caller: Caller) {
                             }
                             _ => continue,
                         },
-                        Out::Quit => Message::Text(ToClient::Quit.to_json().into()),
+                        Out::Quit(text) => Message::Text(text.clone().into()),
                     };
-                    let quit = matches!(&*out, Out::Quit);
+                    let quit = matches!(&*out, Out::Quit(_));
                     if !send(&mut socket, m).await || quit {
                         send(&mut socket, Message::Close(None)).await;
                         return;

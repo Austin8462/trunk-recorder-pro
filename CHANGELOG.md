@@ -5,6 +5,10 @@ under `## [<version>]` when the tag `v<version>` is pushed).
 
 ## [Unreleased]
 
+- **Dashboard:** an open browser reconnects after the recorder service stops and starts, with waiting status
+  and Retry now. Quit still pauses retries and offers Reconnect. Recovery refreshes the current page with
+  audio off; disconnected actions and unconfirmed edits are not automatically replayed.
+
 ## [0.6.4] — 2026-12-05
 
 A fix for P25 control channels next to a much stronger channel, which on fast radios (Airspy, SDRplay, HackRF at

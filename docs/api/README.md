@@ -1312,3 +1312,11 @@ connections that `subscribe` to them.
 The **browser version** of Trunk Recorder Pro (WebAssembly, no server) speaks
 the same messages between its page and a worker, but has no network API for
 other pages to use.
+
+
+### Shutdown and reconnection
+
+The server's `quit` message optionally includes `reconnect`: `true` for an OS/service stop,
+`false` for an explicit Quit command. It is still sent before the socket closes. Older servers
+omit the field; the built-in dashboard treats that as deliberate Quit. Existing clients that
+only inspect `type` remain compatible. A retry does not establish that the service will restart.
