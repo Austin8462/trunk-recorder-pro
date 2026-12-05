@@ -231,6 +231,8 @@ try {
     const c = await cookie();
     await click("luke", `document.querySelector(".user-menu")`);
     await click("Sign out everywhere");
+    await waitFor(`!!document.querySelector('[aria-label="Sign out everywhere?"]')`, "the sign-out confirmation");
+    await click("Sign out", `document.querySelector('[aria-label="Sign out everywhere?"]')`);
     await waitFor(onSignIn, "the sign-in page");
     const s = await fetch(`${origin}/api/session`, { headers: { cookie: `${c.name}=${c.value}` } }).then((r) => r.json());
     if (s.user !== null) throw new Error(`the copied cookie: ${JSON.stringify(s)}`);
