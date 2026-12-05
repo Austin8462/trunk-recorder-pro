@@ -48,3 +48,12 @@ export function subscribeAsking(l: () => void): () => void {
   listeners.add(l);
   return () => void listeners.delete(l);
 }
+
+
+/** A disconnected recorder is a new decision: no old question may act on it. */
+export function cancelAsking(): void {
+  const pending = queue;
+  queue = [];
+  listeners.forEach((l) => l());
+  pending.forEach((q) => q.answer(false));
+}

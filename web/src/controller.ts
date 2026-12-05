@@ -98,7 +98,7 @@ import { editedNow, fromNow } from "./origins.ts";
 import { talkgroupsReplace, unitNamesReplace } from "./rules.ts";
 import type { WorkerTransport } from "./web/workerTransport.ts";
 import { lookedFreqs, lookForMessage, type LookingFor } from "./lookFor.ts";
-import { confirmed } from "./asking.ts";
+import { cancelAsking, confirmed } from "./asking.ts";
 import { withProduct } from "./products.ts";
 
 export interface AppState {
@@ -442,9 +442,17 @@ export function onRecorderMessage(f: (m: FromRecorder) => void): void {
 // Draft fields can commit on unmount. Once interrupted, ignore these writes
 // until the fresh greeting, so showing recovery cannot schedule a later save.
 let connectionInterrupted = false;
+let connectionEpoch = 0;
+/** Capture before awaiting a local file or dialog; its result belongs to this connection. */
+export function currentConnection(): () => boolean {
+  const epoch = connectionEpoch, enabled = !connectionInterrupted;
+  return () => enabled && epoch === connectionEpoch && !connectionInterrupted;
+}
 transport.onConnection = (connected) => {
   if (!connected) {
     connectionInterrupted = true;
+    connectionEpoch++;
+    cancelAsking();
     const unsaved = !!pendingConfig || saving || queued || unanswered.length > 0 || [...wholeSent.values()].some((n) => n > 0);
     if (pendingConfig) clearTimeout(pendingConfig);
     pendingConfig = null;

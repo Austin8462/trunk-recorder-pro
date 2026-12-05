@@ -4,8 +4,9 @@ import { test } from "node:test";
 import { renderToString } from "react-dom/server";
 import { App } from "./App.tsx";
 import { LivePlayer } from "../../docs/api/client.js";
+import { asking } from "./asking.ts";
 import { defaultConfig } from "./config.ts";
-import { nameUnit, retryConnection, setListen, setView, snapshot, transport, updateConfig } from "./controller.ts";
+import { currentConnection, nameUnit, quitApp, retryConnection, setListen, setView, snapshot, transport, updateConfig } from "./controller.ts";
 import { setFeed, useListen } from "./listen.ts";
 import type { ToRecorder } from "./protocol.ts";
 
@@ -72,5 +73,33 @@ test("recovery clears pending writes and listening intent, then accepts authorit
     assert.equal(snapshot().config!.server.autoStart, false);
     assert.equal(snapshot().saveStatus, "failed");
     assert.doesNotMatch(JSON.stringify(sent), /setConfig|setUnitName|"type":"start"|"type":"quit"|"on":true/);
+  } finally { transport.send = send; }
+});
+
+
+test("old confirmation and local-file completions cannot act after reconnect", async () => {
+  const send = transport.send;
+  const sent: ToRecorder[] = [];
+  transport.send = (m) => void sent.push(m);
+  try {
+    hello();
+    transport.onMessage({ type: "state", phase: "running", error: null, ended: false, restartNeeded: false });
+    const quit = quitApp();
+    assert.ok(asking(), "Quit waits for a decision");
+    const current = currentConnection();
+    let finish!: () => void;
+    const file = new Promise<void>((resolve) => { finish = resolve; }).then(() => {
+      if (current()) nameUnit("county", 9, "Old file result");
+    });
+    transport.onConnection(false);
+    const offline = currentConnection();
+    assert.equal(asking(), null, "old confirmation was cancelled");
+    hello();
+    assert.equal(offline(), false, "work started offline cannot become current later");
+    finish();
+    await Promise.all([quit, file]);
+    assert.equal(current(), false);
+    assert.equal(currentConnection()(), true, "a new action may use the new connection");
+    assert.ok(!sent.some((m) => m.type === "quit" || m.type === "setUnitName"));
   } finally { transport.send = send; }
 });

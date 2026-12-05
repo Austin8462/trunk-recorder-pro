@@ -8,7 +8,7 @@
 
 import { useMemo, useRef, useState } from "react";
 import { Fig, Figs } from "./charts.tsx";
-import { downloadText, mayReplaceNames, setNotice, setTalkgroups, setUnitNames, useApp } from "./controller.ts";
+import { currentConnection, downloadText, mayReplaceNames, setNotice, setTalkgroups, setUnitNames, useApp } from "./controller.ts";
 import { Field, FileInput } from "./inputs.tsx";
 import { ORIGIN_SHORT, originCounts } from "./origins.ts";
 import type { Origin, OriginFrom, System, UnitNames } from "./protocol.ts";
@@ -48,7 +48,9 @@ export function TalkgroupsField(props: { sys: TalkgroupsOf; needs?: string; anch
   const report = loaded && tgs.length ? loaded : null;
   /** The talkgroups are `next`, from `from` (none: cleared), unless that loses edits and the user says no. */
   const set = async (next: Talkgroup[], from: OriginFrom | undefined, what: string, file: TalkgroupFileReport | null = null): Promise<boolean> => {
+    const current = currentConnection();
     if (next.length && !(await mayReplaceNames("talkgroups", sys.shortName, next, what))) return false;
+    if (!current()) return false;
     setLoaded(file);
     setTalkgroups(sys.shortName, next, from);
     return true;
@@ -56,7 +58,10 @@ export function TalkgroupsField(props: { sys: TalkgroupsOf; needs?: string; anch
 
   const onFile = async (f: File | undefined) => {
     if (!f) return;
-    const r = readTalkgroupFile(await f.text());
+    const current = currentConnection();
+    const text = await f.text();
+    if (!current()) return;
+    const r = readTalkgroupFile(text);
     if (!r.talkgroups.length) return setNotice(`${f.name}: no talkgroups found.`);
     if (await set(r.talkgroups, { kind: "file", name: f.name }, f.name, r))
       setNotice(`Loaded ${r.talkgroups.length} talkgroups from ${f.name} into ${sys.shortName}.${r.skipped.length ? ` ${r.skipped.length} row(s) without a number skipped.` : ""}`);
@@ -190,9 +195,12 @@ export function UnitNamesField(props: { system: string; value: UnitNames | undef
         accept=".csv,text/csv,text/plain"
         onFile={async (f) => {
           if (!f) return;
-          const r = readUnitNamesFile(await f.text());
+          const current = currentConnection();
+          const text = await f.text();
+          if (!current()) return;
+          const r = readUnitNamesFile(text);
           if (!r.unitNames.length) return setNotice(`${f.name}: no unit names found.`);
-          if (!(await mayReplaceNames("unitNames", props.system, r.unitNames, f.name))) return;
+          if (!(await mayReplaceNames("unitNames", props.system, r.unitNames, f.name)) || !current()) return;
           setLoaded(r);
           setUnitNames(props.system, r.unitNames, { kind: "file", name: f.name });
           setNotice(`Loaded ${r.unitNames.length} unit names from ${f.name} into ${props.system}.`);

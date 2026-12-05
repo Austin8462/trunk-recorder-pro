@@ -258,8 +258,9 @@ An unavailable server may be starting or unreachable; the page does not guess wh
 
 Reconnection refreshes the display and its subscriptions. Audio and the Listen live feed stay
 off until you turn them on. Actions attempted while disconnected are not queued for later;
-unconfirmed edits need review against the recorder's current settings. Reconnecting never
-starts recording or radios. A session that has expired must sign in again as usual.
+unconfirmed edits need review against the recorder's current settings. Pending confirmations
+are dismissed and unfinished name-file imports from the old connection are not applied.
+Reconnecting never starts recording or radios. A session that has expired must sign in again as usual.
 
 **Quit** remains deliberate: automatic retries stop, and its screen has a **Reconnect** button.
 An older server's Quit notification is handled the same way. Initial navigation to a proxy's
