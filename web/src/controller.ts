@@ -9,12 +9,14 @@ import { blank, copyOf, copyOverride, copyOwn, copyPerSite, pluginCopies } from 
 import { renameSystemRefs } from "./pluginSettings.ts";
 import { configReplaced } from "./rules.ts";
 import { countTotals, runCounted } from "./dash/counts.ts";
+import { EVENTS_KEPT, HEARD_KINDS } from "./events.gen.ts";
 import type {
   ApiAccess,
   OwnPasskey,
   SignedInApp,
   Session,
   MonitorEvent,
+  ProblemEvent,
   PlatformInfo,
   Problem,
   Reach,
@@ -29,13 +31,13 @@ import type {
   CaptureWhat,
   Config,
   Conventional,
-  Device,
   DirListing,
   EngineStatus,
   DataKind,
   DataTable,
   FromRecorder,
   LogLine,
+  M4aEncoder,
   Phase,
   InstallProgress,
   PluginsList,
@@ -50,10 +52,13 @@ import type {
   UnitName,
   PluginValues,
   LockableKeys,
-  Radios,
+  Drivers,
+  FoundRadio,
   SourceStatus,
+  StatsRange,
   SiteIdentity,
   SourceProfile,
+  StoreSetting,
   TuneReport,
   Spectrum,
   SurveyBand,
@@ -90,6 +95,7 @@ import {
   trpBase,
 } from "./config.ts";
 import { bare, keepCards } from "./cards.ts";
+import type { SystemKind } from "./systemKinds.gen.ts";
 import { forgetAll, forgetGone } from "./setAside.ts";
 import { WsTransport, type CallExt, type Transport } from "./transport.ts";
 import { mdcHeard, parseUnitsCsv, withUnitName, type MdcUnits, type UnitAliases } from "./units.ts";
@@ -107,6 +113,8 @@ export interface AppState {
   quit: boolean;
   version: string;
   platform: string;
+  /** This computer's name (hello): see [`recorderName`]. */
+  computer: string;
   configPath: string;
   phase: Phase;
   error: string | null;
@@ -119,9 +127,10 @@ export interface AppState {
   talkgroups: Record<string, Talkgroup[]>;
   /** Each system's own names for its radios, by short name (none: absent), in their order: kept beside the config, as its talkgroups. */
   unitNames: Record<string, UnitName[]>;
-  devices: Device[];
-  /** Optional drivers (desktop app); null in the web build. */
-  radios: Radios | null;
+  /** Every radio found, of every kind (the `radios` message's; the browser build's: the dongles granted to it). */
+  radios: FoundRadio[];
+  /** Each driver's state (desktop app); null in the browser build. */
+  drivers: Drivers | null;
   /** Key containers waiting for a password, and which are unlocked. */
   lockable: LockableKeys[];
   /** A USRP search is running. */
@@ -180,6 +189,8 @@ export interface AppState {
   tune: TuneReport | null;
   /** Settings changed since this run started that only apply after a restart: the recorder's verdict (Config::needs_restart), with its phase. */
   restartNeeded: boolean;
+  /** Storage settings saved since the app started that wait for its next start: the recorder's verdict (`state.appRestart`). */
+  appRestart: StoreSetting[];
   /** Plugin settings changes held until Apply, in the order made ([`holdChange`]). */
   held: HeldChange[];
   /** This browser's changes: being saved, all saved, or the last one wasn't (`saveError`: why); idle before any. */
@@ -267,6 +278,7 @@ let state: AppState = {
   quit: false,
   version: "",
   platform: "",
+  computer: "",
   configPath: "",
   phase: "idle",
   error: null,
@@ -276,8 +288,8 @@ let state: AppState = {
   config: null,
   talkgroups: {},
   unitNames: {},
-  devices: [],
-  radios: null,
+  radios: [],
+  drivers: null,
   lockable: [],
   findingRadios: false,
   status: null,
@@ -312,6 +324,7 @@ let state: AppState = {
   profiling: null,
   tune: null,
   restartNeeded: false,
+  appRestart: [],
   held: [],
   saveStatus: "idle",
   saveError: null,
@@ -411,6 +424,15 @@ export function can(c: Capability): boolean {
 }
 
 /**
+ * What this recorder is called: `server.name` (Interfaces → Direct connections), else this
+ * computer's name; "" when neither is known (the browser build). The tab title and the rail
+ * show it, so several recorders' tabs tell apart; apps on the network list it by the same.
+ */
+export function recorderName(s: Pick<AppState, "config" | "computer">): string {
+  return s.config?.server.name?.trim() || s.computer;
+}
+
+/**
  * Whether this connection may change the recorder (hello.access is control):
  * what to show. A view-only one sees no setup, no Start and no editors.
  */
@@ -454,14 +476,29 @@ transport.onMessage = (m: FromRecorder) => {
 /** Lines kept of each system's control channel log. */
 export const LOG_KEPT = 2000;
 
-/** Events kept: as many as the recorder keeps (stats/events.rs RECENT + RECENT_AIR). */
-export const EVENTS_KEPT = 1500;
+/** A problem's event (its start or end, `problem` / `problemGone`): none for a one-off. */
+export function problemEvent(e: MonitorEvent): ProblemEvent | undefined {
+  return e.kind === "problem" || e.kind === "problemGone" ? e : undefined;
+}
 
-/** `events` with `e` added: a start of an episode replaces its events, an end its end (stats/events.rs Monitor::emit). */
-export function withEvent(events: MonitorEvent[], e: MonitorEvent, kept = EVENTS_KEPT): MonitorEvent[] {
-  const ep = e.episode;
-  const rest = ep === undefined ? events : events.filter((x) => x.episode !== ep || (e.ends ? !x.ends : false));
-  return [...rest, e].slice(-kept);
+/** What's heard (a talkgroup or radio new, a signal): kept apart, as the recorder keeps it (events.gen.ts). */
+const heardEvent = (e: MonitorEvent) => HEARD_KINDS.includes(e.kind);
+
+/**
+ * `events` with `e` added: a start of an episode replaces its events, an end its end; then each of the recorder's two rings
+ * its newest, what's heard apart from the rest (stats/events.rs Monitor::emit), so a burst of new radios can't push out a
+ * trouble the recorder still keeps.
+ */
+export function withEvent(events: MonitorEvent[], e: MonitorEvent, kept: { heard: number; rest: number } = EVENTS_KEPT): MonitorEvent[] {
+  const p = problemEvent(e);
+  const ep = p?.episode;
+  const others = ep === undefined ? events : events.filter((x) => problemEvent(x)?.episode !== ep || (p?.ends ? !problemEvent(x)?.ends : false));
+  const all = [...others, e];
+  // (How many over each ring holds: the oldest that many go.)
+  const n = all.filter(heardEvent).length;
+  let [heard, rest] = [n - kept.heard, all.length - n - kept.rest];
+  if (heard <= 0 && rest <= 0) return all;
+  return all.filter((x) => (heardEvent(x) ? heard-- <= 0 : rest-- <= 0));
 }
 
 /** `log` with `lines` added: each system's own, the newest LOG_KEPT, so one system's never push out another's.
@@ -478,16 +515,18 @@ function take(m: FromRecorder): void {
   switch (m.type) {
     // The greeting's end: everything before it said how things are now.
     case "hello":
-      set({ version: m.version, platform: m.platform, configPath: m.configPath, surveyBands: m.surveyBands, capabilities: m.capabilities, access: m.access, user: m.user ?? null });
+      set({ version: m.version, platform: m.platform, computer: m.computer ?? "", configPath: m.configPath, surveyBands: m.surveyBands, capabilities: m.capabilities, access: m.access, user: m.user ?? null });
       void refreshSession();
       if (state.listen) transport.send({ type: "listen", on: true, system: state.listenSystem, talkgroup: state.listenTalkgroup });
       // (A new connection: it watches nothing until told.)
       sendTopics(true);
       // Edits not answered before the connection dropped: sent again (shown meanwhile).
       for (const u of unanswered) sendNameEdit(u);
+      // Lists that waited for an edit of the config the drop left unanswered: after the one still to send, else now (the greeting's config says which systems it has).
+      if (!pendingConfig) sendListsAfterSave(server.config);
       break;
     case "state":
-      set({ phase: m.phase, runError: m.error, ended: m.ended, restartNeeded: m.restartNeeded, ...(m.phase === "starting" ? { calls: [], dropped: [], log: {}, status: null, sources: [], spectra: [], rfDetail: {}, decodeDetail: {} } : {}) });
+      set({ phase: m.phase, runError: m.error, ended: m.ended, restartNeeded: m.restartNeeded, appRestart: m.appRestart ?? [], ...(m.phase === "starting" ? { calls: [], dropped: [], log: {}, status: null, sources: [], spectra: [], rfDetail: {}, decodeDetail: {} } : {}) });
       // A new run counts from nothing: what it counts is all since the reset.
       if (m.phase === "starting") keepCountsReset((k) => !runCounted(k));
       if (m.phase === "idle") set({ nowPlaying: null, stats: null });
@@ -576,11 +615,8 @@ function take(m: FromRecorder): void {
       set({ profile, profiling: null });
       break;
     }
-    case "devices":
-      set({ devices: m.devices });
-      break;
     case "radios":
-      set({ radios: m.radios, findingRadios: false });
+      set({ radios: m.radios, drivers: m.drivers, findingRadios: false });
       break;
     case "keys":
       set({ lockable: m.sources });
@@ -743,16 +779,39 @@ function ask<T extends FromRecorder>(msg: ToRecorder & { id: number }, waitMs = 
 }
 
 export type StatsResult = Extract<FromRecorder, { type: "statsResult" }>;
-export type StatsRange = "10m" | "1h" | "6h" | "24h" | "7d" | "30d" | "90d" | "1y";
 
 /** The history of `series` (names or `prefix*`) over `range`. */
 export function statsQuery(series: string[], range: StatsRange, points?: number): Promise<StatsResult> {
-  return ask<StatsResult>({ type: "statsQuery", id: nextId++, series, range, ...(points ? { points } : {}) });
+  return ask<StatsResult>({ type: "statsQuery", id: nextId++, series, range, ...(points ? { points } : {}) }).then(noteSince);
+}
+
+/** How far back the history goes (Unix s; null: not known yet), as the latest `statsResult` said. */
+let historySince: number | null = null;
+const sinceListeners = new Set<() => void>();
+
+function noteSince(r: StatsResult): StatsResult {
+  if (r.type === "statsResult" && r.since !== undefined && r.since !== historySince) {
+    historySince = r.since;
+    for (const f of sinceListeners) f();
+  }
+  return r;
+}
+
+/** How far back the history goes ([`noteSince`]), kept up as answers come. */
+export function useHistorySince(): number | null {
+  return useSyncExternalStore(
+    (f) => {
+      sinceListeners.add(f);
+      return () => sinceListeners.delete(f);
+    },
+    () => historySince,
+    () => historySince,
+  );
 }
 
 /** The history of `series` from `from` (Unix s) to now. */
 export function statsSince(series: string[], from: number, points?: number): Promise<StatsResult> {
-  return ask<StatsResult>({ type: "statsQuery", id: nextId++, series, from, to: Math.floor(Date.now() / 1000), ...(points ? { points } : {}) });
+  return ask<StatsResult>({ type: "statsQuery", id: nextId++, series, from, to: Math.floor(Date.now() / 1000), ...(points ? { points } : {}) }).then(noteSince);
 }
 
 export type RadioQuery = Omit<Extract<ToRecorder, { type: "radioQuery" }>, "type" | "id">;
@@ -1132,7 +1191,27 @@ function setNames<L extends NameList>(list: L, system: string, rows: NameRows[L]
   const had = state[list][system] ?? [];
   const shown = list === "talkgroups" ? talkgroupsReplace(had as Talkgroup[], rows as Talkgroup[], fromNow(from)) : unitNamesReplace(had as UnitName[], rows as UnitName[], fromNow(from));
   set({ [list]: withList<unknown>(state[list], system, shown), saveStatus: "saving", saveError: null } as Partial<AppState>);
-  transport.send(list === "talkgroups" ? { type: "setTalkgroups", system, talkgroups: rows as Talkgroup[], from } : { type: "setUnitNames", system, unitNames: rows as UnitName[], from });
+  const send = () => transport.send(list === "talkgroups" ? { type: "setTalkgroups", system, talkgroups: rows as Talkgroup[], from } : { type: "setUnitNames", system, unitNames: rows as UnitName[], from });
+  // After an edit of the config made before it (the recorder takes a system's names once it has the system: one just imported or added).
+  if (!pendingConfig && !saving && !queued) send();
+  else {
+    listsAfterSave.push({ key: k, system, send });
+    flushConfig();
+  }
+}
+
+/** Whole lists set while an edit of the config waited to be saved: sent, in order, once it is. */
+let listsAfterSave: { key: string; system: string; send: () => void }[] = [];
+
+/** The config edits before them are answered: the lists waiting go; after one refused or lost (`has`: the recorder's config), only those of a system it has. */
+function sendListsAfterSave(has?: Config | null): void {
+  const waiting = listsAfterSave;
+  listsAfterSave = [];
+  for (const w of waiting) {
+    if (has === undefined || systemNamed(has, w.system)) w.send();
+    else if (wholeSent.get(w.key)) wholeSent.set(w.key, wholeSent.get(w.key)! - 1);
+  }
+  saveSettled();
 }
 
 /**
@@ -1311,6 +1390,7 @@ function configSaved(version: number, error: string | undefined): void {
     if (server.config) set({ config: keepCards(server.config, state.config) });
     basedOn = server.version;
     set({ error });
+    sendListsAfterSave(server.config);
     return;
   }
   basedOn = version;
@@ -1318,7 +1398,7 @@ function configSaved(version: number, error: string | undefined): void {
   if (queued) {
     queued = false;
     sendConfig();
-  }
+  } else sendListsAfterSave();
   saveSettled();
 }
 
@@ -1611,7 +1691,7 @@ export function removePlugin(id: string): void {
   transport.send({ type: "removePlugin", id });
 }
 /** M4A for the plugins that upload it. */
-export function setM4a(patch: { encoder?: string; bitrateKbps?: number }): void {
+export function setM4a(patch: { encoder?: M4aEncoder; bitrateKbps?: number }): void {
   updateConfig((x) => void (x.recording.m4a = { ...(x.recording.m4a ?? { encoder: "auto", bitrateKbps: 32 }), ...patch }));
 }
 // ── the stores ───────────────────────────────────────────────────────────────
@@ -1674,8 +1754,9 @@ export function setNotice(notice: string | null): void {
 export function forgetHistory(): void {
   set({ history: [] });
 }
-export function refreshDevices(): void {
-  transport.send({ type: "devices" });
+/** List the radios found again (quick: no USRP or SoapySDR search); answered with `radios`. */
+export function listRadios(): void {
+  transport.send({ type: "listRadios" });
 }
 /** Search for USRPs and SoapySDR devices (and re-list Airspys and SoapySDR modules); a search can take seconds. */
 export function findRadios(): void {
@@ -1793,17 +1874,16 @@ export function startSurvey(radio: number | Source, scan: SurveyScan, findGain: 
 }
 
 /**
- * The radios the recorder sees that no source uses (and no other program
- * has): spare ones, to scan with while recording. The desktop app's only (the
- * browser version opens its sources' dongles).
+ * The radios the recorder sees that no source uses: spare ones, to scan with while recording, those another program
+ * had when last tried after the rest (it may have let go since). The desktop app's only (the browser version opens its
+ * sources' dongles).
  */
-export function spareRadios(s: Pick<AppState, "devices" | "radios" | "config">): Source[] {
+export function spareRadios(s: Pick<AppState, "radios" | "config">): Source[] {
   if (!can("drivers")) return [];
-  // (None a source names or may open as "the first found", and none that can't be told apart: Config::radio_picks.)
-  const picks = s.config ? pickable(s.config, null, s.devices, s.radios) : null;
-  return detectRadios(s.devices, s.radios, picks ?? undefined)
-    .filter((d) => !d.busy && !picks?.at(d.at).unpickable && !picks?.at(d.at).first)
-    .map((d) => d.source);
+  // (None a source names, has open or may open as "the first found", and none that can't be told apart: Config::radio_picks.)
+  const picks = s.config ? pickable(s.config, null, s.radios) : null;
+  const spare = detectRadios(s.radios, s.config, picks ?? undefined).filter((d) => s.radios[d.at].openBy == null && !picks?.at(d.at).unpickable && !picks?.at(d.at).first);
+  return [...spare.filter((d) => !s.radios[d.at].taken), ...spare.filter((d) => s.radios[d.at].taken)].map((d) => d.source);
 }
 /** The survey's bands that hold any of these frequencies (none: the usual ones). */
 export function bandsHolding(freqs: number[], bands: SurveyBand[]): string[] {
@@ -2186,10 +2266,11 @@ export function applySurvey(i: number, sug: SurveySuggestion, target: SurveyTarg
 /**
  * Add a site (a neighbour the control channel announced, or a scanned
  * control channel): to the system it is of, if that is set up, else as a new
- * system. What it went into ("dcfd-1-3, a site of dcfd"). TETRA's address
- * doesn't say whose it is: `from`, the system announcing it, and whether it's of that system.
+ * system of its kind. What it went into ("dcfd-1-3, a site of dcfd").
+ * `from`: the system announcing it, and whether it's of that system (an
+ * address may not say whose it is: TETRA's).
  */
-export function addSite(controlChannels: number[], expect: SiteIdentity, from?: { shortName: string; same: boolean }): string {
+export function addSite(controlChannels: number[], expect: SiteIdentity, type: SystemKind, from?: { shortName: string; same: boolean }): string {
   let name = "";
   updateConfig((c) => {
     const by = c.systems.findIndex((x) => x.shortName === from?.shortName);
@@ -2202,7 +2283,7 @@ export function addSite(controlChannels: number[], expect: SiteIdentity, from?: 
       name = siteLabel(sys, site);
       return;
     }
-    const sys = newSystem(c, { shortName: shortNameFor(c, expect), ...(by >= 0 ? { type: c.systems[by].type } : {}), controlChannelsHz: controlChannels, expect });
+    const sys = newSystem(c, { shortName: shortNameFor(c, expect), type, controlChannelsHz: controlChannels, expect });
     withLicenses(sys, sys.sites[0], true);
     c.systems.push(sys);
     name = sys.shortName;
@@ -2283,10 +2364,10 @@ export function stop(): void {
   transport.send({ type: "stop" });
 }
 
-/** System `shortName` (trunked or conventional) switched on or off, as Setup's Record switch (the recorder saves it): while recording, it stops or starts at once and the others record on (a system off at Start waits for the next one). Its radios stay open. After this browser's edit not sent yet. */
-export function setSystemEnabled(shortName: string, enabled: boolean): void {
+/** System `id` (trunked or conventional: its config id) switched on or off, as Setup's Record switch (the recorder saves it): while recording, it stops or starts at once and the others record on (a system off at Start waits for the next one). Its radios stay open. After this browser's edit not sent yet. */
+export function setSystemEnabled(id: number, enabled: boolean): void {
   flushConfig();
-  transport.send({ type: "setSystemEnabled", system: shortName, enabled });
+  transport.send({ type: "setSystemEnabled", system: id, enabled });
 }
 
 /** Release the run's radio `source` (its id) while recording (closed, to swap or look at it; the others record on), or resume it. Not saved. */

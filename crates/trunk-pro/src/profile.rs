@@ -41,10 +41,9 @@ fn measure(cfg: &Config, req: &Request) -> Result<Value, String> {
     while !p.done() {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(SourceMsg::Samples { block, .. }) => {
-                match &block {
-                    crate::sdr::Block::U8(b) => p.push_u8(b),
-                    crate::sdr::Block::Iq(b) => p.push_iq(b),
-                    crate::sdr::Block::Real16(_) | crate::sdr::Block::Audio { .. } => {}
+                // (The inbox makes real samples I/Q; a stream's audio has none.)
+                if let Some(iq) = block.iq() {
+                    p.push_iq(iq);
                 }
                 last = Instant::now();
             }
@@ -53,7 +52,7 @@ fn measure(cfg: &Config, req: &Request) -> Result<Value, String> {
                 break;
             }
             Ok(SourceMsg::End { .. }) | Err(RecvTimeoutError::Disconnected) => break,
-            Ok(SourceMsg::Tuned { .. } | SourceMsg::Gain { .. } | SourceMsg::Opened { .. } | SourceMsg::Released { .. }) => {}
+            Ok(SourceMsg::Tuned { .. } | SourceMsg::Gain { .. } | SourceMsg::Opened { .. } | SourceMsg::Released { .. } | SourceMsg::Reopened) => {}
             Err(RecvTimeoutError::Timeout) if last.elapsed() > TIMEOUT => {
                 err = Some("the source sent nothing".into());
                 break;

@@ -129,26 +129,26 @@
       "repository": "https://github.com/jschmall/icecast-endpoint",
       "license": "MIT",
       "tier": "community",
-      "version": "0.6.1",
+      "version": "0.6.2",
       "api": 1,
-      "tag": "v0.6.1",
-      "commit": "7b1a5090faeccfb51db1e086cd1fb93e3fd3deb7",
+      "tag": "v0.6.2",
+      "commit": "cdea534dadada18b11ad294dbe70cf55825708cb",
       "assets": {
         "x86_64-unknown-linux-gnu": {
-          "url": "https://github.com/jschmall/icecast-endpoint/releases/download/v0.6.1/icecast-endpoint-0.6.1-x86_64-unknown-linux-gnu.tar.gz",
-          "sha256": "38efa4fc9463f35e47c95ff07d13d14c2ee464da97fe363b7031415d5e62c2de"
+          "url": "https://github.com/jschmall/icecast-endpoint/releases/download/v0.6.2/icecast-endpoint-0.6.2-x86_64-unknown-linux-gnu.tar.gz",
+          "sha256": "7a5a2edb936b798f824d20a60a39263d796eec0b50318d6b6458c53a9c46d7f9"
         },
         "aarch64-unknown-linux-gnu": {
-          "url": "https://github.com/jschmall/icecast-endpoint/releases/download/v0.6.1/icecast-endpoint-0.6.1-aarch64-unknown-linux-gnu.tar.gz",
-          "sha256": "23adf1c098a86f3de52df842d74bf637f9728378e91b6de84a257af876837f37"
+          "url": "https://github.com/jschmall/icecast-endpoint/releases/download/v0.6.2/icecast-endpoint-0.6.2-aarch64-unknown-linux-gnu.tar.gz",
+          "sha256": "a38a0f4af7a4c0d7facdf4d47948aecafa2e160bdd55fc087682427a233e02e4"
         },
         "universal-apple-darwin": {
-          "url": "https://github.com/jschmall/icecast-endpoint/releases/download/v0.6.1/icecast-endpoint-0.6.1-universal-apple-darwin.tar.gz",
-          "sha256": "f6f4db92f02a85c688c45d040c49c3ca238b2b7eaf0eae3ce5f7703eadf05657"
+          "url": "https://github.com/jschmall/icecast-endpoint/releases/download/v0.6.2/icecast-endpoint-0.6.2-universal-apple-darwin.tar.gz",
+          "sha256": "e49c23a0d0e60754c3b1ae7ce457afcae53adfb926bd4a7f8710c295c5bfd7a5"
         },
         "x86_64-pc-windows-msvc": {
-          "url": "https://github.com/jschmall/icecast-endpoint/releases/download/v0.6.1/icecast-endpoint-0.6.1-x86_64-pc-windows-msvc.zip",
-          "sha256": "18bd4de3d2920c3bac8f213cfe45dcea4ad621b2221d6a6522fd3869fd6fdb62"
+          "url": "https://github.com/jschmall/icecast-endpoint/releases/download/v0.6.2/icecast-endpoint-0.6.2-x86_64-pc-windows-msvc.zip",
+          "sha256": "cbbc3f9b5517b2c97a2d3b0a51d66ef867a65fc6b7f1028d57aa05cef003e818"
         }
       }
     },
@@ -219,26 +219,26 @@
       "repository": "https://github.com/TrunkRecorder/trunk-plugin-notify",
       "license": "GPL-3.0-or-later",
       "tier": "official",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "api": 1,
-      "tag": "v0.3.0",
-      "commit": "5a27cce7b787a42a6ae0deb7489b1418da54daca",
+      "tag": "v0.4.0",
+      "commit": "5854eaa48ec47221e0d8991b07bbce2e012e8f7c",
       "assets": {
         "x86_64-unknown-linux-gnu": {
-          "url": "https://github.com/TrunkRecorder/trunk-plugin-notify/releases/download/v0.3.0/notify-0.3.0-x86_64-unknown-linux-gnu.tar.gz",
-          "sha256": "c517ed24433c5ea6cf6b766b2196c5f159362f1fe6969fcdade4d3c15e07230a"
+          "url": "https://github.com/TrunkRecorder/trunk-plugin-notify/releases/download/v0.4.0/notify-0.4.0-x86_64-unknown-linux-gnu.tar.gz",
+          "sha256": "e98f077580c0025570bf64c15e693e9ecef7a842689f0aa6c59c01b18ea2c775"
         },
         "aarch64-unknown-linux-gnu": {
-          "url": "https://github.com/TrunkRecorder/trunk-plugin-notify/releases/download/v0.3.0/notify-0.3.0-aarch64-unknown-linux-gnu.tar.gz",
-          "sha256": "77ec2d5fc9828387d3c565187d4e2e601193c81b27ee9d9b8c6a601d45b1dcd9"
+          "url": "https://github.com/TrunkRecorder/trunk-plugin-notify/releases/download/v0.4.0/notify-0.4.0-aarch64-unknown-linux-gnu.tar.gz",
+          "sha256": "660dd3dd61a83d4db8f4a5cbe513df0f72f4e7c84cff014c1c82ac088b74e593"
         },
         "universal-apple-darwin": {
-          "url": "https://github.com/TrunkRecorder/trunk-plugin-notify/releases/download/v0.3.0/notify-0.3.0-universal-apple-darwin.tar.gz",
-          "sha256": "8a4992b2115b4e89ea9c7f1d96e5043dfb19178f71807c47a4a2a3fcd55f0061"
+          "url": "https://github.com/TrunkRecorder/trunk-plugin-notify/releases/download/v0.4.0/notify-0.4.0-universal-apple-darwin.tar.gz",
+          "sha256": "980efabd3a7b6af347c7a675e39753d4d80dce770c95f28ba399c157ca481314"
         },
         "x86_64-pc-windows-msvc": {
-          "url": "https://github.com/TrunkRecorder/trunk-plugin-notify/releases/download/v0.3.0/notify-0.3.0-x86_64-pc-windows-msvc.zip",
-          "sha256": "0dac8c444ee12db27ba4afefee3f4ae6e2950f7829398cd9fca688f102bf4cd6"
+          "url": "https://github.com/TrunkRecorder/trunk-plugin-notify/releases/download/v0.4.0/notify-0.4.0-x86_64-pc-windows-msvc.zip",
+          "sha256": "254a9669b0d3d79e5dae2c2712b2be4ee234c55bc8d528be37cfd8b5bd6c6f08"
         }
       }
     },
@@ -395,6 +395,36 @@
       }
     },
     {
+      "id": "trunk-plugin-ais",
+      "name": "AIS",
+      "description": "Decodes AIS ship reports from the two marine AIS channels: a vessel map, NMEA out over UDP, and rescue-beacon alerts.",
+      "repository": "https://github.com/cinsu/trunk-plugin-ais",
+      "license": "MIT",
+      "tier": "community",
+      "version": "0.1.3",
+      "api": 1,
+      "tag": "v0.1.3",
+      "commit": "bc46862a95523d59899a708d41f42bb0c84d6358",
+      "assets": {
+        "x86_64-unknown-linux-gnu": {
+          "url": "https://github.com/cinsu/trunk-plugin-ais/releases/download/v0.1.3/trunk-plugin-ais-0.1.3-x86_64-unknown-linux-gnu.tar.gz",
+          "sha256": "7edabaa8d653a6605c532c632d5e61f019e5ca9f9d9ebfda81d1da919dde5e7e"
+        },
+        "aarch64-unknown-linux-gnu": {
+          "url": "https://github.com/cinsu/trunk-plugin-ais/releases/download/v0.1.3/trunk-plugin-ais-0.1.3-aarch64-unknown-linux-gnu.tar.gz",
+          "sha256": "a54a8f49dc759e3cf33bca6c8c2806ab953f02060b730f7f1e8056aec8730533"
+        },
+        "universal-apple-darwin": {
+          "url": "https://github.com/cinsu/trunk-plugin-ais/releases/download/v0.1.3/trunk-plugin-ais-0.1.3-universal-apple-darwin.tar.gz",
+          "sha256": "9439cca55cf7766148b4d225d3b9d94343aea123f8f62493e9ab793a6db4befb"
+        },
+        "x86_64-pc-windows-msvc": {
+          "url": "https://github.com/cinsu/trunk-plugin-ais/releases/download/v0.1.3/trunk-plugin-ais-0.1.3-x86_64-pc-windows-msvc.zip",
+          "sha256": "cda00d1312334f3ade44e7ddb3640d65ff89b62430b8b41c6606fc0d0581b7c5"
+        }
+      }
+    },
+    {
       "id": "trunk-plugin-zello",
       "name": "Zello Streaming",
       "description": "Streams live radio audio to Zello and Zello Work channels.",
@@ -431,26 +461,26 @@
       "repository": "https://github.com/kb2ear/trunk-plugin-unit-script",
       "license": "MIT",
       "tier": "community",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "api": 1,
-      "tag": "v0.3.0",
-      "commit": "6960ab754fafd70f831c786395b5f2dac92632a3",
+      "tag": "v0.3.1",
+      "commit": "d57df51073c202d9753672118571b0d04532cbc8",
       "assets": {
         "x86_64-unknown-linux-gnu": {
-          "url": "https://github.com/kb2ear/trunk-plugin-unit-script/releases/download/v0.3.0/unit-script-0.3.0-x86_64-unknown-linux-gnu.tar.gz",
-          "sha256": "e61af0f1223e8cce99ac71d22337c2d0a2a5596e4e622bcca0e7bff5373348a7"
+          "url": "https://github.com/kb2ear/trunk-plugin-unit-script/releases/download/v0.3.1/unit-script-0.3.1-x86_64-unknown-linux-gnu.tar.gz",
+          "sha256": "b8fbcb8f3b12d99d1b7e031630b4ab6aea373aa3341ab8955d44cab46936ed45"
         },
         "aarch64-unknown-linux-gnu": {
-          "url": "https://github.com/kb2ear/trunk-plugin-unit-script/releases/download/v0.3.0/unit-script-0.3.0-aarch64-unknown-linux-gnu.tar.gz",
-          "sha256": "2417ce006e64682d785f731fd76a39bedaa13910dff5c918677f27a247901613"
+          "url": "https://github.com/kb2ear/trunk-plugin-unit-script/releases/download/v0.3.1/unit-script-0.3.1-aarch64-unknown-linux-gnu.tar.gz",
+          "sha256": "2876596d0925bdacd02da5931765a94c836c3ec3ceab7f96a784d46b120a0af0"
         },
         "universal-apple-darwin": {
-          "url": "https://github.com/kb2ear/trunk-plugin-unit-script/releases/download/v0.3.0/unit-script-0.3.0-universal-apple-darwin.tar.gz",
-          "sha256": "e006a990dfa8ad4b14b4d4876474470fe0b8a93afde0e169d18984ed7d21072c"
+          "url": "https://github.com/kb2ear/trunk-plugin-unit-script/releases/download/v0.3.1/unit-script-0.3.1-universal-apple-darwin.tar.gz",
+          "sha256": "5f6925503ac985afb716e03d40ff7da8c9db0cde4bd7b66187405c41ecd74332"
         },
         "x86_64-pc-windows-msvc": {
-          "url": "https://github.com/kb2ear/trunk-plugin-unit-script/releases/download/v0.3.0/unit-script-0.3.0-x86_64-pc-windows-msvc.zip",
-          "sha256": "6f12d25009d9f931f76192a3d806cf0599e657f9475085dbe5cdac4de9cbf844"
+          "url": "https://github.com/kb2ear/trunk-plugin-unit-script/releases/download/v0.3.1/unit-script-0.3.1-x86_64-pc-windows-msvc.zip",
+          "sha256": "5ad42329dc9fcc8687d733d0db3ec6dfdf13ec872c2cf3b9fc74ad39c8603bd0"
         }
       }
     },

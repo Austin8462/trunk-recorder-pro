@@ -6,8 +6,8 @@
 // tell is listed, greyed, with why.
 
 import { useState } from "react";
-import type { ClockInfo, FolderRow, MonitorSettings, PlatformInfo, SeriesData } from "../protocol.ts";
-import { mayEdit, updateConfig, useApp, useTopic, type StatsRange } from "../controller.ts";
+import type { ClockInfo, FolderRow, MonitorSettings, PlatformInfo, SeriesData, StatsRange } from "../protocol.ts";
+import { mayEdit, updateConfig, useApp, useTopic } from "../controller.ts";
 import { Card, Choice, Fig, Figs, HeatStrip, Info, LiveSpark, Meter, Ribbon, Stat, TimeSeries, type Level } from "../charts.tsx";
 import { ago, bytes, clockAt, dur, ms, num, pct } from "../fmt.ts";
 import { FOLDER_LABEL, METER_ZONES, PROBLEM_LIGHT, connections, connectionsSummary, folderWhy, platformHealth, problemsOf, total, useHistory, useRanges } from "./data.ts";
@@ -15,6 +15,7 @@ import { Field, NumberInput, TextArea, TextInput, Toggle } from "../inputs.tsx";
 import { Switch } from "../SetupLayout.tsx";
 import { StorageView } from "./Storage.tsx";
 import { diskCounted } from "./counts.ts";
+import { TableWrap } from "../scrollRow.tsx";
 
 const PRESSURE = ["normal", "warning", "critical"];
 
@@ -263,7 +264,7 @@ export function PlatformPage() {
           />
         </div>
         {links.length > 0 && (
-          <div className="table-wrap">
+          <TableWrap>
             <table className="calls">
               <thead>
                 <tr>
@@ -288,7 +289,7 @@ export function PlatformPage() {
                 ))}
               </tbody>
             </table>
-          </div>
+          </TableWrap>
         )}
         {v["net/dns"] !== undefined && <Figs inline items={[{ k: "Name lookup", v: num(v["net/dns"], 0), u: "ms" }]} />}
         {s.config?.monitor && mayEdit() && <NetworkSettings m={s.config.monitor} />}

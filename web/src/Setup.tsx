@@ -1,14 +1,12 @@
 import { Fragment, useEffect, useId, useMemo, useRef, useState } from "react";
 import { INDEX_USES } from "./storeIndexes.ts";
+import { rangeText, within, type Limited } from "./limits.ts";
 import { Clip, Fig, Figs, Info, shorten, SystemDot, SystemTag } from "./charts.tsx";
 import {
   activeSites,
   activeSystems,
-  AM_LOW_CUT_MAX_HZ,
   BANDWIDTH_PRESETS,
   defaultBandwidthKhz,
-  SQUELCH_HANG_MAX_MS,
-  SQUELCH_OPEN_MAX_MS,
   channelsToCsv,
   defaultTalkgroups,
   defaultLog,
@@ -35,15 +33,17 @@ import {
   systemColor,
   usableHalfWidth,
   siteLockFields,
+  siteAddress,
   SYSTEM_KINDS,
-  siteText,
   systemType,
   pickable,
   needsDriver,
   kindDesktopOnly,
   hasBiasT,
   airspyGains,
-  networkRadio,
+  radioInUse,
+  radiosOf,
+  sourceCaps,
   pickedBySerial,
   type RadioPick,
   type SerialKind,
@@ -76,7 +76,7 @@ import {
   renameSystem,
   newSiteOf,
   openGuide,
-  refreshDevices,
+  listRadios,
   setChannelFile,
   setNotice,
   setSetupTab,
@@ -93,10 +93,11 @@ import { setChannelMode, setRtlLink, setSourceKind } from "./setAside.ts";
 import { M4aSettings, PluginSetupPanel, SystemPluginSettings, useM4aPlugins } from "./Plugins.tsx";
 import { joinPluginSettings, renameSystemRefs } from "./pluginSettings.ts";
 import { SystemDelays } from "./Delays.tsx";
+import { TalkgroupPicker } from "./TalkgroupPick.tsx";
 import { SignalTaps } from "./Taps.tsx";
 import { SystemSignals } from "./Signals.tsx";
 import { IconAntenna, IconDongle, IconDatabase, IconFolder, IconLock, IconPuzzle, IconTower } from "./Onboarding.tsx";
-import type { AirspyGainMode, Channel, Config, Conventional, Demod, Device, FccLicenses, HeardCode, LockableKeys, LogSettings, Recording, RecordingOverride, RecordingRules, Site, SiteIdentity, SoapyServer, SoapyState, Source, SampleFormat, Stereo, StorageSettings, System } from "./protocol.ts";
+import type { AirspyGainMode, Channel, Config, Conventional, Demod, FccLicenses, FoundRadio, HeardCode, LockableKeys, LogSettings, Recording, RecordingOverride, RecordingRules, SampleFormat, Site, SiteIdentity, SoapyServer, SoapyState, Source, Stereo, StorageSettings, StoreSetting, System, WireFormat } from "./protocol.ts";
 import { DEFAULT_FORMAT, FilenameEditor } from "./FilenameEditor.tsx";
 import { GuardBand } from "./Rolloff.tsx";
 import { SurveyPanel } from "./Survey.tsx";
@@ -114,7 +115,9 @@ import { AccessSection } from "./Access.tsx";
 import { BiasT, CopyButton, DraftInput, Field, FileInput, NumberInput, ReleaseSlider, TextInput, Toggle } from "./inputs.tsx";
 import { asTyped, cleanShortName, lcnTable, mhz, mhzList, msps } from "./fieldText.ts";
 import { SourceSuggestion, SourcesAdvice, useSourceAdvice } from "./sourceAdvice.tsx";
-import { openTodos, waiting, type Waiting } from "./todo.ts";
+import { ScrollRow, scrollBehavior, TableWrap } from "./scrollRow.tsx";
+import { codecTarget, openTodos, waiting, type Waiting } from "./todo.ts";
+import { problemsOf } from "./dash/data.ts";
 import { allModes, modeInfo } from "./modes.ts";
 import { folderProblem, parseAccess, sameAccess, sameChannel, toneLabel, type AccessParts, type ToneLabel } from "./rules.ts";
 import { PrivacyCode, ToneName } from "./ToneName.tsx";
@@ -134,33 +137,36 @@ function useTodosAt(kinds: string[], name: string): number {
 function tabOf(target: string): SetupTab {
   if (target.startsWith("plugin")) return "plugins";
   if (target.startsWith("src-")) return "radios";
+  if (target.startsWith("access-")) return "access";
   return /^(channels|squelch|convplug|convunits|convsignals|conv)-/.test(target) ? "conventional" : "systems";
 }
 
-/** Show a setup field (`need-<target>`): switch to its page and tab, scroll to it and flash it. */
-export function showTodo(target: string, tries = 0): void {
+/** Show a setup field (`need-<target>`): switch to its page and tab, scroll to it and flash it
+ * (and with `focus`, ready to type in: it, or the first field in it). */
+export function showTodo(target: string, tries = 0, focus = false): void {
   if (currentView() !== "setup") {
     setView("setup");
-    return void setTimeout(() => showTodo(target, tries), 60);
+    return void setTimeout(() => showTodo(target, tries, focus), 60);
   }
   if (currentTab() !== tabOf(target)) {
     setSetupTab(tabOf(target));
-    return void setTimeout(() => showTodo(target, tries), 60);
+    return void setTimeout(() => showTodo(target, tries, focus), 60);
   }
   const el = document.getElementById(`need-${target}`);
   // Not drawn yet (a plugin just installed, say): a moment more.
-  if (!el && tries < 30) return void setTimeout(() => showTodo(target, tries + 1), 100);
+  if (!el && tries < 30) return void setTimeout(() => showTodo(target, tries + 1, focus), 100);
   // In a folded card (a site's, in its system's): open them, then look again.
   const folded: HTMLElement[] = [];
   for (let card = el?.closest<HTMLElement>("[data-card]"); card; card = card.parentElement?.closest<HTMLElement>("[data-card]")) if (card.dataset.collapsed) folded.push(card);
   if (folded.length) {
     for (const card of folded) setCardOpen(card.dataset.card!, true);
-    return void setTimeout(() => showTodo(target, tries), 60);
+    return void setTimeout(() => showTodo(target, tries, focus), 60);
   }
   if (el instanceof HTMLDetailsElement) el.open = true;
   // (Or in a folded section of one: a site's plugin settings, say.)
   for (let d = el?.parentElement?.closest("details"); d; d = d.parentElement?.closest("details")) d.open = true;
-  el?.scrollIntoView({ behavior: "smooth", block: "center" });
+  if (focus) (el?.matches("input, select, textarea") ? el : el?.querySelector<HTMLElement>("input, select, textarea"))?.focus({ preventScroll: true });
+  el?.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
   el?.classList.remove("flash");
   void el?.offsetWidth;
   el?.classList.add("flash");
@@ -174,7 +180,7 @@ export function showWaiting(w: Waiting): void {
     setView("setup");
     return void setTimeout(() => showWaiting(w), 60);
   }
-  document.getElementById("waiting")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  document.getElementById("waiting")?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
 }
 
 /** What's waiting on you (todo.ts `waiting`): each with where it is, and what to do about it here. */
@@ -401,8 +407,8 @@ const CSV_COLUMNS: [string, React.ReactNode, string][] = [
   ["TG Number", <>The number its calls are filed under (the archive folder, OpenMHz, the Listen page)</>, "p25 / dmr / nxdn: the air's; else the frequency in kHz (more rows on it: 1543251, 1543252 …)"],
   ["Alpha Tag", "Its name", "the talkgroup file's, by TG"],
   ["Description, Tag, Category", "As in a talkgroup file", "—"],
-  ["Squelch dB", "Open threshold, dB above the noise floor, 3–40", "the system's"],
-  ["Bandwidth kHz", "fm and am: the channel filter's width, 4–20", "the mode's"],
+  ["Squelch dB", `Open threshold, dB above the noise floor, ${rangeText("Channel.squelchDb")}`, "the system's"],
+  ["Bandwidth kHz", `fm and am: the channel filter's width, ${rangeText("Channel.bandwidthKhz")}`, "the mode's"],
   ["Enable", <><code>false</code>, <code>no</code>, <code>0</code> or <code>off</code> keeps the row without recording it</>, "on"],
   ["AutoTune", <>p25, dmr, nxdn: <code>true</code> lets its calls correct the source's frequency error (a repeater output to trust)</>, "off"],
 ];
@@ -678,11 +684,15 @@ function DriverMissing(props: { kind: Source["type"]; detail: string; platform: 
 }
 const OS_LABEL: Record<string, string> = { macos: "macOS", linux: "Debian / Ubuntu", windows: "Windows" };
 
-/** A found radio's note in a picker's list: why it can't be picked, or that it's picked by its index, shown before it ("", neither). */
-const pickNote = (p: RadioPick | undefined) => {
+/**
+ * A found radio's note in a picker's list ("", none): why it can't be picked, or that it's picked by its index; and
+ * whether it's in use (radioInUse: open in a source, or another program had it, as of when), said, not refused.
+ */
+const pickNote = (c: Config, f: FoundRadio, p: RadioPick | undefined) => {
   const u = p?.unpickable;
-  if (u) return u.why === "source" ? ` (${u.title}'s)` : u.why === "noSerial" ? " (no serial)" : " (same serial as another)";
-  return p?.at != null ? " (by index)" : "";
+  const why = u ? (u.why === "source" ? ` (${u.title}'s)` : u.why === "noSerial" ? " (no serial)" : " (same serial as another)") : p?.at != null ? " (by index)" : "";
+  const use = radioInUse(c, f);
+  return `${why}${use ? ` · ${use}` : ""}`;
 };
 
 /** A found radio that can't be told apart from another of its family by its serial (an RTL-SDR's is picked by its index instead). */
@@ -694,8 +704,8 @@ const pickSays = (picks: RadioPick[]) => picks.some((p) => twin(p) || p.first);
  * What a kind's found radios say about picking one (Config::radio_picks): those that can't be
  * told apart, and how to fix it (an RTL-SDR's is picked by its index meanwhile, and its serial
  * is set with rtl_eeprom; another kind's is its maker's, the same on clones); another source on
- * "the first found": which one it takes (an RTL-SDR's, the first no other source names), or that
- * it may take any.
+ * "the first found": which one it takes (a kind named by serial: the first no other source
+ * names), or that it may take any (one named by device arguments, which its driver picks).
  */
 function PickHint(props: { kind: Source["type"]; picks: RadioPick[]; freeSerial?: string }) {
   const web = !can("drivers");
@@ -717,8 +727,8 @@ function PickHint(props: { kind: Source["type"]; picks: RadioPick[]; freeSerial?
         ))}
       {twins > 0 && first && " "}
       {first &&
-        (SOURCE_KINDS[props.kind].byPlace ? (
-          <>{props.picks.flatMap((p, n) => (p.first ? [`${p.first.title} on First available takes Index ${n}`] : [])).join("; ")}: the first no other source names.</>
+        (SOURCE_KINDS[props.kind].device === "serial" ? (
+          <>{props.picks.flatMap((p, n) => (p.first ? [`${p.first.title} on First available takes ${SOURCE_KINDS[props.kind].byPlace ? `Index ${n}` : `#${n + 1} listed`}`] : [])).join("; ")}: the first no other source names.</>
         ) : (
           <>
             {first.title} opens the first {label} found, which may be any of these: give it its own too.
@@ -734,7 +744,7 @@ function PickHint(props: { kind: Source["type"]; picks: RadioPick[]; freeSerial?
  * so: one not plugged in, or a serial several share (each of those is offered by its index), so the list never shows
  * another pick than what's saved.
  */
-function DongleSelect(props: { src: Source; devices: Device[]; picks: RadioPick[]; onPick: (d?: Device, pick?: RadioPick) => void }) {
+function DongleSelect(props: { c: Config; src: Source; devices: FoundRadio[]; picks: RadioPick[]; onPick: (d?: FoundRadio, pick?: RadioPick) => void }) {
   const { src, devices, picks } = props;
   const mine = deviceId(src);
   // The one an option would name it, as the source is saved.
@@ -743,7 +753,7 @@ function DongleSelect(props: { src: Source; devices: Device[]; picks: RadioPick[
     nameDongle(x, d, picks[n]);
     return deviceId(x) === mine;
   });
-  const sharing = src.type === "rtlsdr" && src.deviceIndex == null && src.serial ? devices.filter((d) => d.serial === src.serial).length : 0;
+  const sharing = src.type === "rtlsdr" && src.deviceIndex == null && src.serial ? devices.filter((d) => d.id === src.serial).length : 0;
   const kept = !!mine && as < 0;
   return (
     <select value={!mine ? "" : kept ? "kept" : String(as)} onChange={(e) => e.target.value !== "kept" && props.onPick(devices[Number(e.target.value)], picks[Number(e.target.value)])}>
@@ -755,10 +765,9 @@ function DongleSelect(props: { src: Source; devices: Device[]; picks: RadioPick[
         </option>
       )}
       {devices.map((d, n) => (
-        <option key={d.index} value={String(n)} disabled={!!picks[n]?.unpickable}>
-          Index {d.index} · {d.product}
-          {d.serial ? ` · SN ${d.serial}` : ""}
-          {pickNote(picks[n])}
+        <option key={n} value={String(n)} disabled={!!picks[n]?.unpickable}>
+          Index {n} · {d.label}
+          {pickNote(props.c, d, picks[n])}
         </option>
       ))}
     </select>
@@ -766,23 +775,23 @@ function DongleSelect(props: { src: Source; devices: Device[]; picks: RadioPick[
 }
 
 /** A radio picked by serial from those its driver found (Airspy, HydraSDR, bladeRF, HackRF), as this source may pick them (`picks`, in its driver's order). */
-function SerialPicker(props: { kind: SerialKind; serial: string; picks: RadioPick[]; freeSerial?: string; onChange: (serial: string) => void }) {
+function SerialPicker(props: { c: Config; kind: SerialKind; serial: string; picks: RadioPick[]; freeSerial?: string; onChange: (serial: string) => void }) {
   const s = useApp();
   const { kind, serial } = props;
   const k = SOURCE_KINDS[kind];
-  const state = s.radios?.[kind];
-  const devices = state?.devices ?? [];
+  const state = s.drivers?.[kind];
+  const devices = radiosOf(s.radios, kind);
   const hint = !devices.length ? <span className="warn-text">None found</span> : pickSays(props.picks) ? <PickHint kind={kind} picks={props.picks} freeSerial={props.freeSerial} /> : state?.detail;
   return (
     <Field label={k.label} hint={hint} info={devices.length ? undefined : `${state?.detail ?? k.driver?.name}. Plug one in, then Refresh.`}>
       <div className="row">
         <select value={serial} onChange={(e) => props.onChange(e.target.value)}>
           <option value="">First available</option>
-          {serial && !devices.some((d) => d.serial === serial) && <option value={serial}>SN {serial} (not connected)</option>}
+          {serial && !devices.some((d) => d.id === serial) && <option value={serial}>SN {serial} (not connected)</option>}
           {devices.map((d, n) => (
-            <option key={n} value={d.serial} disabled={!!props.picks[n]?.unpickable}>
+            <option key={n} value={d.id} disabled={!!props.picks[n]?.unpickable}>
               {d.label}
-              {pickNote(props.picks[n])}
+              {pickNote(props.c, d, props.picks[n])}
             </option>
           ))}
         </select>
@@ -996,6 +1005,22 @@ function AirspyGainFields(props: { src: Extract<Source, { type: "airspy" | "hydr
   );
 }
 
+/** Samples on a radio's link (a USRP's or bladeRF's `wireFormat`): none chooses, as `auto` says. */
+function WireFormatField(props: { value: WireFormat | undefined; info: string; auto: string; options: [WireFormat, string][]; onChange: (v: WireFormat | undefined) => void }) {
+  return (
+    <Field label="Wire format" info={props.info}>
+      <select value={props.value ?? ""} aria-label="Wire format" onChange={(e) => props.onChange((e.target.value || undefined) as WireFormat | undefined)}>
+        <option value="">{props.auto}</option>
+        {props.options.map(([v, label]) => (
+          <option key={v} value={v}>
+            {label}
+          </option>
+        ))}
+      </select>
+    </Field>
+  );
+}
+
 /** A HackRF's gain stages: the IF LNA (8 dB steps), the baseband VGA (2 dB steps) and the +14 dB RF amp. */
 function HackrfGainFields(props: { src: Extract<Source, { type: "hackrf" }>; edit: EditSource }) {
   const { src, edit } = props;
@@ -1137,10 +1162,10 @@ export function SourceCard(props: { c: Config; i: number; advice?: Advice | null
   const center = resolvedCenters(c)[i];
   const auto = src.centerHz ? null : center;
   // The radio picked, as its driver found it: an Airspy R2 runs at 10 / 2.5 MSPS, a Mini at 6 / 3.
-  const found = foundRadio(s.radios, src);
+  const found = sourceCaps(s.radios, src);
   const foundRates = ratesText(found);
   // A radio on the network, as it last answered: the recorder asks it when its address is saved.
-  const netError = networkRadio(s.radios, src)?.error;
+  const netError = foundRadio(s.radios, src)?.error;
   const edit = (fn: (x: Source) => void) => updateConfig((x) => fn(x.sources[i]));
   // The first time a SpyServer answers for an address entered here, the rate starts at its highest (not for one
   // already in the config when Setup opened: that rate was chosen).
@@ -1159,10 +1184,10 @@ export function SourceCard(props: { c: Config; i: number; advice?: Advice | null
   const setKind = (kind: Source["type"]) => updateConfig((x) => setSourceKind(x, i, kind));
   const fileRef = useRef<HTMLInputElement>(null);
   // The radios found, as this source may pick them: none another source names, none that can't be told apart.
-  const picks = pickable(c, i, s.devices, s.radios);
-  const radios = s.radios;
+  const picks = pickable(c, i, s.radios);
+  const drivers = s.drivers;
   // Its driver isn't installed (desktop app).
-  const driverState = needsDriver(src) ? radios?.[src.type] : undefined;
+  const driverState = needsDriver(src) ? drivers?.[src.type] : undefined;
   const missing = !!driverState && !driverState.available;
   const needs = useNeed()(`src-${i}`);
 
@@ -1243,7 +1268,7 @@ export function SourceCard(props: { c: Config; i: number; advice?: Advice | null
           <Field
             label="Dongle"
             hint={
-              !s.devices.length ? (
+              !radiosOf(s.radios, "rtlsdr").length ? (
                 <span className="warn-text">{web ? "None connected" : "None found"}</span>
               ) : (
                 <PickHint kind="rtlsdr" picks={picks.of("rtlsdr")} freeSerial={picks.freeSerial} />
@@ -1251,13 +1276,13 @@ export function SourceCard(props: { c: Config; i: number; advice?: Advice | null
             }
           >
             <div className="row">
-              <DongleSelect src={src} devices={s.devices} picks={picks.of("rtlsdr")} onPick={(d, pick) => edit((x) => nameDongle(x, d, pick))} />
+              <DongleSelect c={c} src={src} devices={radiosOf(s.radios, "rtlsdr")} picks={picks.of("rtlsdr")} onPick={(d, pick) => edit((x) => nameDongle(x, d, pick))} />
               {web ? (
                 <button className="btn ghost small" onClick={() => void connectDongle()}>
                   Connect…
                 </button>
               ) : (
-                <button className="btn ghost small" onClick={refreshDevices}>
+                <button className="btn ghost small" onClick={listRadios}>
                   Refresh
                 </button>
               )}
@@ -1294,10 +1319,10 @@ export function SourceCard(props: { c: Config; i: number; advice?: Advice | null
             <Field
               label="USRP"
               hint={
-                radios?.usrp.devices === null
-                  ? radios?.usrp.detail ?? "UHD"
-                  : radios?.usrp.devices?.length
-                    ? radios.usrp.detail
+                !drivers?.usrp.searched
+                  ? drivers?.usrp.detail ?? "UHD"
+                  : radiosOf(s.radios, "usrp").length
+                    ? drivers.usrp.detail
                     : <span className="warn-text">None found</span>
               }
             >
@@ -1310,10 +1335,10 @@ export function SourceCard(props: { c: Config; i: number; advice?: Advice | null
                   onChange={(v) => edit((x) => x.type === "usrp" && void (x.args = v))}
                 />
                 <datalist id={`usrp-${i}`}>
-                  {(radios?.usrp.devices ?? []).map((d, n) => (
-                    <option key={n} value={d.args} disabled={!!picks.of("usrp")[n]?.unpickable}>
+                  {radiosOf(s.radios, "usrp").map((d, n) => (
+                    <option key={n} value={d.id} disabled={!!picks.of("usrp")[n]?.unpickable}>
                       {d.label}
-                      {pickNote(picks.of("usrp")[n])}
+                      {pickNote(c, d, picks.of("usrp")[n])}
                     </option>
                   ))}
                 </datalist>
@@ -1329,17 +1354,41 @@ export function SourceCard(props: { c: Config; i: number; advice?: Advice | null
           </Field>
         )}
         {src.type === "usrp" && (
-          <Field label="Wire format" info="Samples on the USB or network link: sc12 and sc8 take less of it, at some cost in range.">
-            <select value={src.wireFormat ?? ""} aria-label="Wire format" onChange={(e) => edit((x) => x.type === "usrp" && void (x.wireFormat = e.target.value || undefined))}>
-              <option value="">Auto — sc16, or sc12 for a B2xx on USB 2.0 above 8 MSPS</option>
-              <option value="sc16">sc16</option>
-              <option value="sc12">sc12 (B2xx)</option>
-              <option value="sc8">sc8</option>
-            </select>
-          </Field>
+          <WireFormatField
+            value={src.wireFormat}
+            info="Samples on the USB or network link: sc12 and sc8 take less of it, at some cost in range."
+            auto="Auto — sc16, or sc12 for a B2xx on USB 2.0 above 8 MSPS"
+            options={[["sc16", "sc16"], ["sc12", "sc12 (B2xx)"], ["sc8", "sc8"]]}
+            onChange={(v) => edit((x) => x.type === "usrp" && void (x.wireFormat = v))}
+          />
+        )}
+        {src.type === "bladerf" && (
+          <Toggle
+            label="Oversample"
+            hint="6.25–122.88 MSPS, sc8 or sc12 samples (bladeRF 2.0)"
+            checked={!!src.oversample}
+            onChange={(v) =>
+              edit((x) => {
+                if (x.type !== "bladerf") return;
+                x.oversample = v || undefined;
+                if (v) x.bandwidthHz = 0;
+                if (v && x.wireFormat === "sc16") x.wireFormat = undefined;
+              })
+            }
+          />
+        )}
+        {src.type === "bladerf" && (
+          <WireFormatField
+            value={src.wireFormat}
+            info="Samples on the USB: sc12 packs sc16's 12 bits into three quarters of the bytes but has no timestamps, so dropped samples aren't counted; sc8 takes half, at some cost in range. Both need a bladeRF 2.0."
+            auto={src.oversample ? "Auto — sc8" : "Auto — sc16"}
+            options={[...(src.oversample ? [] : [["sc16", "sc16"] as [WireFormat, string]]), ["sc12", "sc12 (packed)"], ["sc8", "sc8"]]}
+            onChange={(v) => edit((x) => x.type === "bladerf" && void (x.wireFormat = v))}
+          />
         )}
         {pickedBySerial(src) && !missing && (
           <SerialPicker
+            c={c}
             kind={src.type}
             serial={src.serial}
             picks={picks.of(src.type)}
@@ -1349,7 +1398,7 @@ export function SourceCard(props: { c: Config; i: number; advice?: Advice | null
                 if (!pickedBySerial(x)) return;
                 x.serial = v;
                 // Radios of one kind can run at different rates (an Airspy R2 and a Mini): start at one the picked radio does.
-                x.rateHz = rateFor(x.rateHz, foundRadio(s.radios, x));
+                x.rateHz = rateFor(x.rateHz, sourceCaps(s.radios, x));
               })
             }
           />
@@ -1381,10 +1430,10 @@ export function SourceCard(props: { c: Config; i: number; advice?: Advice | null
               <Field
                 label="Device"
                 hint={
-                  !radios?.soapy || radios.soapy.devices === null
-                    ? radios?.soapy?.detail ?? "SoapySDR"
-                    : radios.soapy.devices.length
-                      ? radios.soapy.detail
+                  !drivers?.soapy.searched && !radiosOf(s.radios, "soapy").length
+                    ? drivers?.soapy.detail ?? "SoapySDR"
+                    : radiosOf(s.radios, "soapy").length
+                      ? drivers?.soapy.detail
                       : <span className="warn-text">None found</span>
                 }
               >
@@ -1397,10 +1446,10 @@ export function SourceCard(props: { c: Config; i: number; advice?: Advice | null
                     onChange={(v) => edit((x) => x.type === "soapy" && void (x.args = v))}
                   />
                   <datalist id={`soapy-${i}`}>
-                    {(radios?.soapy?.devices ?? []).map((d, n) => (
-                      <option key={n} value={d.args} disabled={!!picks.of("soapy")[n]?.unpickable}>
+                    {radiosOf(s.radios, "soapy").map((d, n) => (
+                      <option key={n} value={d.id} disabled={!!picks.of("soapy")[n]?.unpickable}>
                         {d.label}
-                        {pickNote(picks.of("soapy")[n])}
+                        {pickNote(c, d, picks.of("soapy")[n])}
                       </option>
                     ))}
                   </datalist>
@@ -1415,8 +1464,8 @@ export function SourceCard(props: { c: Config; i: number; advice?: Advice | null
               <Field label="Device settings" info="key=value pairs; SoapySDRUtil --probe lists them." wide>
                 <TextInput className="mono" value={src.settings} placeholder="e.g. biastee=true" onChange={(v) => edit((x) => x.type === "soapy" && void (x.settings = v))} />
               </Field>
-              {!!radios?.soapy?.servers?.length && <SoapyServers servers={radios.soapy.servers} />}
-              {radios?.soapy && <SoapyModules soapy={radios.soapy} />}
+              {!!drivers?.soapy.servers.length && <SoapyServers servers={drivers.soapy.servers} />}
+              {drivers?.soapy.available && <SoapyModules soapy={drivers.soapy} />}
             </>
           ))}
         {src.type === "file" &&
@@ -1508,8 +1557,8 @@ export function SourceCard(props: { c: Config; i: number; advice?: Advice | null
           />
         </Field>
         {src.type === "bladerf" && (
-          <Field label="Filter bandwidth, MHz" info="The analog low-pass filter. Blank: the sample rate.">
-            <DraftInput className="mono" codec={mhz} value={src.bandwidthHz} placeholder={formatMhz(src.rateHz, 2)} aria-label="Filter bandwidth, MHz" onChange={(hz) => edit((x) => x.type === "bladerf" && void (x.bandwidthHz = hz))} />
+          <Field label="Filter bandwidth, MHz" info="The analog low-pass filter. Blank: the sample rate. Oversampling sets it itself.">
+            <DraftInput className="mono" codec={mhz} value={src.bandwidthHz} placeholder={src.oversample ? "set by oversampling" : formatMhz(src.rateHz, 2)} disabled={!!src.oversample} aria-label="Filter bandwidth, MHz" onChange={(hz) => edit((x) => x.type === "bladerf" && void (x.bandwidthHz = hz))} />
           </Field>
         )}
         <div className="wide">
@@ -1835,8 +1884,8 @@ export function ConventionalPanel(props: { c: Config; k: number }) {
         <Field label="Name">
           <TextInput value={conv.name ?? ""} placeholder="County Fire" onChange={(v) => edit((x) => void (v ? (x.name = v) : delete x.name))} />
         </Field>
-        <Field needs={need(`squelch-${name}`)} anchor={`squelch-${name}`} label="Squelch, dB" hint={<>Channels' default <Info>dB above the noise floor, 3–40. A channel's own Squelch wins.</Info></>}>
-          <NumberInput label="Squelch, dB above noise" value={conv.squelchDb} onChange={(v) => edit((x) => void (x.squelchDb = Math.max(3, Math.min(40, v ?? 8))))} />
+        <Field needs={need(`squelch-${name}`)} anchor={`squelch-${name}`} label="Squelch, dB" hint={<>Channels' default <Info>dB above the noise floor, {rangeText("Conventional.squelchDb")}. A channel's own Squelch wins.</Info></>}>
+          <NumberInput label="Squelch, dB above noise" value={conv.squelchDb} onChange={(v) => edit((x) => void (x.squelchDb = within("Conventional.squelchDb", v ?? 8)))} />
         </Field>
         <Toggle
           label="Auto squelch"
@@ -1973,7 +2022,7 @@ export function ConventionalPanel(props: { c: Config; k: number }) {
             {(["tag", "group"] as const).map((f) => (
               <Suggestions key={f} id={lists[f]} values={suggest[f]} />
             ))}
-            <div className="table-wrap channels-wrap">
+            <TableWrap className="channels-wrap">
               <table className="calls channels">
                 <thead>
                   <tr>
@@ -2100,7 +2149,7 @@ export function ConventionalPanel(props: { c: Config; k: number }) {
                           onChange={(v) =>
                             editRow(i, (x) => {
                               if (v === undefined) delete x.squelchDb;
-                              else x.squelchDb = Math.max(3, Math.min(40, v));
+                              else x.squelchDb = within("Channel.squelchDb", v);
                             })
                           }
                         />
@@ -2178,7 +2227,7 @@ export function ConventionalPanel(props: { c: Config; k: number }) {
                     ))}
                   </tbody>
                 </table>
-              </div>
+              </TableWrap>
             {!linked && (
               <div className="row">
                 <span className="spacer" />
@@ -2367,7 +2416,7 @@ function DemodGroup(props: { conv: Conventional; edit: (fn: (d: Demod) => void) 
       if (v === undefined) delete x[k];
       else x[k] = v;
     });
-  const clamp = (v: number | undefined, max: number) => (v === undefined ? undefined : Math.max(0, Math.min(max, Math.round(v))));
+  const clamp = (v: number | undefined, key: Limited) => (v === undefined ? undefined : within(key, Math.round(v)));
   return (
     <Group title="Demodulation" hint={<>Analog audio <Info>How the analog channels become audio. Default suits most channels; each channel's bandwidth is in its row.</Info></>} cols={3}>
       {fm && (
@@ -2388,14 +2437,14 @@ function DemodGroup(props: { conv: Conventional; edit: (fn: (d: Demod) => void) 
       )}
       {am && (
         <Field label="AM low cut, Hz" hint="Cuts hum and flutter · 0: off">
-          <NumberInput label="AM low cut, Hz" value={d.amLowCutHz} placeholder="200" onChange={(v) => set("amLowCutHz", clamp(v, AM_LOW_CUT_MAX_HZ))} />
+          <NumberInput label="AM low cut, Hz" value={d.amLowCutHz} placeholder="200" onChange={(v) => set("amLowCutHz", clamp(v, "Demod.amLowCutHz"))} />
         </Field>
       )}
       <Field label="Squelch open delay, ms" hint={<>Ignores splatter <Info>The carrier must hold this long, so a neighbour's splatter doesn't open it</Info></>}>
-        <NumberInput label="Squelch open delay, ms" value={d.squelchOpenMs} placeholder="30" onChange={(v) => set("squelchOpenMs", clamp(v, SQUELCH_OPEN_MAX_MS))} />
+        <NumberInput label="Squelch open delay, ms" value={d.squelchOpenMs} placeholder="30" onChange={(v) => set("squelchOpenMs", clamp(v, "Demod.squelchOpenMs"))} />
       </Field>
       <Field label="Squelch hang, ms" hint={<>Bridges fades <Info>Bridges fades on weak signals; the noise after a transmission is still cut. Live audio runs this much later.</Info></>}>
-        <NumberInput label="Squelch hang, ms" value={d.squelchHangMs} placeholder="2" onChange={(v) => set("squelchHangMs", clamp(v, SQUELCH_HANG_MAX_MS))} />
+        <NumberInput label="Squelch hang, ms" value={d.squelchHangMs} placeholder="2" onChange={(v) => set("squelchHangMs", clamp(v, "Demod.squelchHangMs"))} />
       </Field>
     </Group>
   );
@@ -2643,6 +2692,7 @@ function SmartnetFields(props: { site: Site; edit: (fn: (x: Site) => void) => vo
 const SYSTEM_OWN: [keyof System, string][] = [
   ["unitNames", "unit names"],
   ["recording", "recording rules"],
+  ["recordTalkgroups", "talkgroups recorded"],
   ["pluginDelays", "plugin delays"],
   ["signals", "signals"],
   ["keys", "keys"],
@@ -2744,7 +2794,7 @@ function SiteCard(props: { c: Config; i: number; k: number; onRemoveSystem: () =
             <h3>{name}</h3>
             <span className="set-card-sub mono">
               {site.controlChannelsHz.length ? `${site.controlChannelsHz.map((f) => formatMhz(f)).join(", ")} MHz` : "no control channel"}
-              {locked ? ` · ${siteText(lockedTo)}` : ""}
+              {locked ? ` · ${siteAddress(lockedTo, sys.type)}` : ""}
             </span>
           </div>
           <div className="row set-card-chips">
@@ -2837,7 +2887,7 @@ function SiteCard(props: { c: Config; i: number; k: number; onRemoveSystem: () =
         {lockFields.length > 0 && (
           <details className={`help wide${need(`site-${at}`) ? " needs" : ""}`} id={`need-site-${at}`} open={need(`site-${at}`) ? true : undefined}>
             <summary>
-              Site lock {locked ? <span className="chip ok">{siteText(lockedTo)}</span> : <span className="muted">off</span>}
+              Site lock {locked ? <span className="chip ok">{siteAddress(lockedTo, sys.type)}</span> : <span className="muted">off</span>}
             </summary>
             <p className="muted small">
               {need(`site-${at}`) && (
@@ -2906,14 +2956,15 @@ function checkSites(sys: System): void {
 /** Where ETSI's EN 300 395-2 archive is published. */
 const ETSI_CODEC_URL = "https://www.etsi.org/deliver/etsi_en/300300_300399/30039502/";
 
-/** A TETRA system's speech codec: found, or what to do (calls are followed either way). */
-function TetraCodec() {
+/** A TETRA system's speech codec: found, or (while the recorder has its `noCodec` problem) what to do; calls are followed either way. */
+function TetraCodec({ sys }: { sys: System }) {
   const codec = useSelect((x) => x.host?.platform.tetraCodec ?? null, (a, b) => a?.found === b?.found && a?.folder === b?.folder && a?.problem === b?.problem);
-  if (!codec) return null;
+  const missing = useSelect((x) => problemsOf(x, "system", sys.id).some((p) => p.what.kind === "noCodec"));
+  if (!codec || (!codec.found && !missing)) return null;
   return (
-    <div className="field wide" id="need-tetra-codec">
+    <div className="field wide" id={`need-${codecTarget(sys.shortName)}`}>
       <span className="field-label">Speech codec</span>
-      {codec.found ? (
+      {!missing ? (
         <span className="tone-ok small">Found: ETSI's tables, in {codec.folder}</span>
       ) : (
         <>
@@ -3089,7 +3140,7 @@ export function SystemCard(props: { c: Config; i: number }) {
             ))}
           </select>
         </Field>
-        {sys.type === "tetra" && <TetraCodec />}
+        {sys.type === "tetra" && <TetraCodec sys={sys} />}
         {sys.type === "smartnet" && (
           <Field label="Default voice" hint="Unknown talkgroups, until granted">
             <select value={sys.defaultMode ?? "digital"} onChange={(e) => edit((x) => void (e.target.value === "analog" ? (x.defaultMode = "analog") : delete x.defaultMode))}>
@@ -3153,6 +3204,26 @@ export function SystemCard(props: { c: Config; i: number }) {
               else delete x.unitNames;
             })
           }
+        />
+      </Group>
+      <Group
+        title="Talkgroups recorded"
+        hint={
+          <>
+            Every one, only some, or all but some{" "}
+            <Info>
+              Left out: not recorded, shown as Not picked. Patched with one that&apos;s recorded: recorded. The file&apos;s Ignore rows stay ignored, and Unlisted talkgroups (Recording) still
+              decides talkgroups not in the file. Saved as <code>recordTalkgroups</code>, from the next start.
+            </Info>
+          </>
+        }
+        cols={1}
+      >
+        <TalkgroupPicker
+          label="Talkgroups recorded"
+          value={sys.recordTalkgroups}
+          names={app.talkgroups[sys.shortName] ?? []}
+          onChange={(v) => edit((x) => void (v ? (x.recordTalkgroups = v) : delete x.recordTalkgroups))}
         />
       </Group>
       <Group title="Plugins" hint="Default: the Plugins tab's" cols={1}>
@@ -3279,7 +3350,7 @@ type Rule =
       /** A change suggested for a system of `sites` sites with these settings, if any. */
       suggest?: (sites: number, r: RecordingRules) => string | undefined;
     }
-  | { key: NumRule; kind: "num"; label: string; hint?: string; min: number; max: number; zero?: string }
+  | { key: NumRule; kind: "num"; label: string; hint?: string; zero?: string }
   | { key: "filenameFormat"; kind: "text"; label: string };
 
 const RULE_GROUPS: { title: string; hint?: string; rules: Rule[] }[] = [
@@ -3288,7 +3359,7 @@ const RULE_GROUPS: { title: string; hint?: string; rules: Rule[] }[] = [
     rules: [
       { key: "recordUnknown", kind: "bool", label: "Unlisted talkgroups", hint: "Not in the talkgroup file" },
       { key: "recordUnitToUnit", kind: "bool", label: "Unit-to-unit calls", hint: "Private, radio to radio" },
-      { key: "callTimeoutS", kind: "num", label: "Call timeout, s", hint: "Silence that ends a call", min: 1, max: 30 },
+      { key: "callTimeoutS", kind: "num", label: "Call timeout, s", hint: "Silence that ends a call" },
       {
         key: "conversationMode",
         kind: "bool",
@@ -3303,17 +3374,15 @@ const RULE_GROUPS: { title: string; hint?: string; rules: Rule[] }[] = [
   {
     title: "Which calls are kept",
     rules: [
-      { key: "minCallS", kind: "num", label: "Shortest call, s", hint: "Shorter: deleted, not uploaded", min: 0, max: 60, zero: "keep all" },
+      { key: "minCallS", kind: "num", label: "Shortest call, s", hint: "Shorter: deleted, not uploaded", zero: "keep all" },
       {
         key: "minTransmissionS",
         kind: "num",
         label: "Shortest transmission, s",
         hint: "Shorter key-ups dropped",
-        min: 0,
-        max: 10,
         zero: "keep all",
       },
-      { key: "maxCallS", kind: "num", label: "Longest call, s", hint: "Longer: split, nothing lost", min: 0, max: 3600, zero: "no limit" },
+      { key: "maxCallS", kind: "num", label: "Longest call, s", hint: "Longer: split, nothing lost", zero: "no limit" },
       { key: "keepSilentCalls", kind: "bool", label: "Calls with no audio", hint: "Encrypted or undecoded" },
       { key: "keepNoiseCalls", kind: "bool", label: "Hiss and whistles", hint: "Analog conventional calls with no speech" },
     ],
@@ -3322,9 +3391,9 @@ const RULE_GROUPS: { title: string; hint?: string; rules: Rule[] }[] = [
     title: "Audio",
     rules: [
       { key: "normalizeAudio", kind: "bool", label: "Even out loudness" },
-      { key: "digitalLevelDb", kind: "num", label: "Digital level, dB", min: -20, max: 20 },
-      { key: "analogLevelDb", kind: "num", label: "Analog level, dB", min: -20, max: 20 },
-      { key: "toneSteadyDb", kind: "num", label: "Tone steadiness, dB", hint: "Tone levels must not vary by more than this amount to be detected.", min: 6, max: 20 },
+      { key: "digitalLevelDb", kind: "num", label: "Digital level, dB" },
+      { key: "analogLevelDb", kind: "num", label: "Analog level, dB" },
+      { key: "toneSteadyDb", kind: "num", label: "Tone steadiness, dB", hint: "Tone levels must not vary by more than this amount to be detected." },
     ],
   },
   {
@@ -3394,7 +3463,7 @@ function CallRules(props: { c: Config }) {
                   label={rule.label}
                   value={r[rule.key]}
                   placeholder={rule.zero ? `0 = ${rule.zero}` : undefined}
-                  onChange={(v) => set(rule.key, Math.max(rule.min, Math.min(rule.max, v ?? 0)))}
+                  onChange={(v) => set(rule.key, within(`Recording.${rule.key}`, v ?? 0))}
                 />
               </Field>
             ) : (
@@ -3505,7 +3574,7 @@ function RecordingOverridePanel(props: OverrideProps & { title: string; groups: 
                   label={rule.label}
                   value={own[rule.key]}
                   placeholder={`Default (${ruleValue(rule, base[rule.key])})`}
-                  onChange={(v) => set(rule.key, v === undefined ? undefined : Math.max(rule.min, Math.min(rule.max, v)))}
+                  onChange={(v) => set(rule.key, v === undefined ? undefined : within(`Recording.${rule.key}`, v))}
                 />
               )}
             </Field>
@@ -3527,11 +3596,20 @@ function RecordingOverridePanel(props: OverrideProps & { title: string; groups: 
 /**
  * Setup → Data (desktop app): where the recorder keeps what it keeps (the
  * call index, talkgroups, aliases, the radio registry, the dashboard's
- * history) and how much it writes. Each takes effect from the next start.
+ * history) and how much it writes. The store reads most of these only when
+ * the app starts: each one saved since says so (the recorder's `appRestart`).
  * What's in it and how big: the dashboard's Platform → Storage.
  */
 function DataTab(props: { c: Config }) {
   const st = props.c.storage;
+  const waiting = useApp().appRestart;
+  // (A setting saved that the store takes only when the app next starts: a chip beside it.)
+  const nextStart = (...keys: StoreSetting[]) =>
+    keys.some((k) => waiting.includes(k)) && (
+      <span className="chip warn" title="Saved · the store takes it when Trunk Recorder Pro next starts">
+        Next app start
+      </span>
+    );
   const set = (patch: Partial<StorageSettings>) => updateConfig((x) => void (x.storage = { backend: "sqlite", url: "", retentionDays: 120, commitSeconds: 300, ...x.storage, ...patch }));
   const low = !!st?.lowWrite;
   const registryRadios = st?.registryRadios ?? 20000;
@@ -3541,7 +3619,7 @@ function DataTab(props: { c: Config }) {
     { key: "radioIndex", label: "Radio call history", use: INDEX_USES.transmissions_radio, on: st?.radioIndex !== false, cost: "High", level: "warn" },
   ] as const;
   return (
-    <Section title="Data" hint="Changes apply from the next start">
+    <Section title="Data" hint="Kept between runs">
       <section className="set-card">
         <Group
           title="Store"
@@ -3552,14 +3630,22 @@ function DataTab(props: { c: Config }) {
             </>
           }
         >
-          <Field label="Kept in">
+          <Field label="Kept in" hint={nextStart("backend")}>
             <select value={st?.backend ?? "sqlite"} onChange={(e) => set({ backend: e.target.value as "sqlite" | "postgres" })}>
               <option value="sqlite">This computer (SQLite)</option>
               <option value="postgres">A PostgreSQL server</option>
             </select>
           </Field>
           {st?.backend === "postgres" && (
-            <Field label="PostgreSQL connection" hint="One recorder per database or schema" wide>
+            <Field
+              label="PostgreSQL connection"
+              hint={
+                <>
+                  {nextStart("url")} One recorder per database or schema
+                </>
+              }
+              wide
+            >
               <TextInput className="mono" value={st.url ?? ""} placeholder="postgres://user:password@host/database" onChange={(v) => set({ url: v })} />
             </Field>
           )}
@@ -3583,10 +3669,13 @@ function DataTab(props: { c: Config }) {
                 Low-write
               </button>
             </div>
+            {nextStart("lowWrite")}
             {low && (
               <Figs
                 inline
                 items={[
+                  // (Saved and not yet in force: said first, so the figures read as what's to come.)
+                  waiting.includes("lowWrite") && { k: "From", v: "Next app start", level: "warn" },
                   { k: "Call lists", v: "Recent calls only", title: "No call index" },
                   { k: "Dashboard history", v: "Hourly" },
                   { k: "Commit", v: "Hourly" },
@@ -3602,6 +3691,7 @@ function DataTab(props: { c: Config }) {
                   <Info label={x.label}>
                     Finds {x.use.finds}. Used by {x.use.used}. On a busy system the radio index is most of what the store writes, the talkgroup index about a third as much.
                   </Info>
+                  {nextStart(x.key)}
                 </div>
                 <Figs
                   inline
@@ -3612,8 +3702,16 @@ function DataTab(props: { c: Config }) {
                 />
               </div>
             ))}
-          <Field label="Write every, s" hint="Longer: fewer writes" info="Calls show at once either way.">
-            <NumberInput label="Write every, s" value={st?.commitSeconds ?? 300} onChange={(v) => set({ commitSeconds: Math.max(10, Math.min(3600, Math.round(v ?? 300))) })} />
+          <Field
+            label="Write every, s"
+            hint={
+              <>
+                {nextStart("commitSeconds")} Longer: fewer writes
+              </>
+            }
+            info="Calls show at once either way."
+          >
+            <NumberInput label="Write every, s" value={st?.commitSeconds ?? 300} onChange={(v) => set({ commitSeconds: within("StorageSettings.commitSeconds", Math.round(v ?? 300)) })} />
           </Field>
         </Group>
         <Group
@@ -3638,12 +3736,43 @@ function DataTab(props: { c: Config }) {
           <Field label="Forget after, days unheard" hint="0: never" info="A talkgroup, radio or pair not heard for this long.">
             <NumberInput label="Forget after, days unheard" value={st?.registryDays ?? 365} onChange={(v) => set({ registryDays: Math.max(0, Math.round(v ?? 365)) })} />
           </Field>
+          {!low && (
+            <div className="field wide index-switch">
+              <div className="row">
+                <Switch label="Activity by site" checked={st?.siteActivity !== false} onChange={(v) => set({ siteActivity: v ? undefined : false })} />
+                <Info label="Activity by site">
+                  For a system of several sites: where each talkgroup is heard (its page's Sites card, the Talkgroups list's most active site) and where each radio last affiliated. A system of one site keeps nothing more either way.
+                </Info>
+              </div>
+              <Figs
+                inline
+                items={[
+                  { k: "Writes", v: "Low", title: "A little more of the registry written each time a talkgroup is heard: a day by hour, the week by day, per site" },
+                  { k: "Off", v: "No Sites card" },
+                ]}
+              />
+            </div>
+          )}
         </Group>
         <Group title="How long">
-          <Field label="Call history, days" hint="0: forever · files untouched" info="How long calls stay findable by talkgroup and radio. Their files aren't touched.">
+          <Field
+            label="Call history, days"
+            hint={
+              <>
+                {nextStart("retentionDays")} 0: forever · files untouched
+              </>
+            }
+            info="How long calls stay findable by talkgroup and radio. Their files aren't touched.">
             <NumberInput label="Call history, days" value={st?.retentionDays ?? 120} onChange={(v) => set({ retentionDays: Math.max(0, Math.round(v ?? 120)) })} />
           </Field>
-          <Field label="Dashboard history, days" hint="Hourly · 0: forever" info="How far back the dashboard's charts go, kept by the hour.">
+          <Field
+            label="Dashboard history, days"
+            hint={
+              <>
+                {nextStart("statsDays")} Hourly · 0: forever
+              </>
+            }
+            info="How far back the dashboard's charts go, kept by the hour.">
             <NumberInput label="Dashboard history, days" value={st?.statsDays ?? 365} onChange={(v) => set({ statsDays: Math.max(0, Math.round(v ?? 365)) })} />
           </Field>
         </Group>
@@ -3681,7 +3810,7 @@ function SetupTabs(props: { c: Config; tab: SetupTab }) {
     plugins: s.plugins ? s.plugins.plugins.length : null,
   };
   return (
-    <nav className="setup-tabs" role="tablist" aria-label="Setup">
+    <ScrollRow as="nav" className="setup-tabs" role="tablist" aria-label="Setup">
       {TABS.filter((t) => (t.id !== "plugins" || can("plugins")) && (t.id !== "access" || can("service")) && (t.id !== "data" || !web)).map((t) => {
         const todo = todos.filter((x) => x.target && tabOf(x.target) === t.id).length;
         return (
@@ -3698,7 +3827,7 @@ function SetupTabs(props: { c: Config; tab: SetupTab }) {
         );
       })}
       <SaveStatus />
-    </nav>
+    </ScrollRow>
   );
 }
 
@@ -3853,7 +3982,7 @@ export function Setup() {
                       <NumberInput
                         label="RAM spool size, MB"
                         value={c.recording.ramSpool.sizeMb}
-                        onChange={(v) => updateConfig((x) => void (x.recording.ramSpool = { ...x.recording.ramSpool!, sizeMb: Math.max(16, Math.min(8192, Math.round(v || 256))) }))}
+                        onChange={(v) => updateConfig((x) => void (x.recording.ramSpool = { ...x.recording.ramSpool!, sizeMb: within("Recording.ramSpool.sizeMb", Math.round(v || 256)) }))}
                       />
                     </Field>
                   )}
@@ -3862,10 +3991,10 @@ export function Setup() {
             </Group>
             <Group title="Recording" cols={3}>
               <Field label="Recorders" hint="Calls recorded at once">
-                <NumberInput label="Recorders" value={c.recording.maxRecorders} onChange={(v) => updateConfig((x) => void (x.recording.maxRecorders = Math.max(1, Math.min(64, Math.round(v || 32)))))} />
+                <NumberInput label="Recorders" value={c.recording.maxRecorders} onChange={(v) => updateConfig((x) => void (x.recording.maxRecorders = within("Recording.maxRecorders", Math.round(v || 32))))} />
               </Field>
               <Field label="Pre-roll, s" hint="Audio before each grant">
-                <NumberInput label="Pre-roll, s" value={c.recording.prerollS} onChange={(v) => updateConfig((x) => void (x.recording.prerollS = Math.max(0, Math.min(3, v || 0))))} />
+                <NumberInput label="Pre-roll, s" value={c.recording.prerollS} onChange={(v) => updateConfig((x) => void (x.recording.prerollS = within("Recording.prerollS", v || 0)))} />
               </Field>
               <Field label="P25 voice decoder">
                 <select value={c.recording.vocoder ?? "fixed"} onChange={(e) => updateConfig((x) => void (x.recording.vocoder = e.target.value as "fixed" | "enhanced" | "mbelib"))}>

@@ -3,6 +3,7 @@
 //! (`<captureDir>/<shortName>/<YYYY>/<M>/<D>/<tg>-<epoch>_<freq>.wav|json`, a folder per system) and
 //! publishes what happens to the browser interface through the [`Hub`].
 
+use trunk_core::dsp::iq16::I16Scale;
 use crate::kept;
 use trunk_app::config::{edit_names, NameLists, SystemNames};
 use trunk_app::protocol::TalkgroupEdit;
@@ -68,6 +69,10 @@ impl Out {
                 let listen = ToClient::Host(crate::access::view::listen_host(body));
                 Out::Split { full: m.to_json(), listen: listen.to_json() }
             }
+            ToClient::MonitorEvent(body) => match crate::access::view::listen_event(body) {
+                Some(listen) => Out::Split { full: m.to_json(), listen: ToClient::MonitorEvent(listen).to_json() },
+                None => Out::Control(m.to_json()),
+            },
             _ if m.audience() == Audience::Control => Out::Control(m.to_json()),
             _ => Out::Text(m.to_json()),
         }
@@ -94,11 +99,13 @@ pub struct PhaseInfo {
     pub ended: bool,
     /// The config waits for the next Start ([`Ctx::restart_check`]).
     pub restart_needed: bool,
+    /// The storage settings that wait for the app's next start ([`Ctx::restart_check`]).
+    pub app_restart: Vec<trunk_app::config::StoreSetting>,
 }
 
 impl PhaseInfo {
     pub fn message(&self) -> ToClient {
-        ToClient::State { phase: self.phase, error: self.error.clone(), ended: self.ended, restart_needed: self.restart_needed }
+        ToClient::State { phase: self.phase, error: self.error.clone(), ended: self.ended, restart_needed: self.restart_needed, app_restart: self.app_restart.clone() }
     }
 }
 
@@ -130,6 +137,9 @@ pub struct Ctx {
     pub dropped: Mutex<VecDeque<DroppedCall>>,
     /// The call store: every finished call, indexed (off when it can't be opened).
     pub db: crate::db::Db,
+    /// The storage settings the store and the dashboard's history opened with, when the
+    /// app started: what they go by until the next ([`trunk_app::config::StorageSettings::waits_for_app_start`]).
+    pub opened_storage: trunk_app::config::StorageSettings,
     /// Signalled by a browser's `quit`.
     pub quit: tokio::sync::Notify,
     /// The interfaces the config serves changed: the server serves them so ([`crate::interfaces::serve::reconcile`]).
@@ -232,8 +242,8 @@ pub enum EngineCmd {
     /// A call the engine saved wasn't kept after all (its files couldn't be written; a data-only
     /// one nothing was decoded from): lost as any call is ([`Session::lost_by_platform`]).
     Lost(Box<trunk_app::session::LostCall>),
-    /// A call's audio (`bytes`, as a WAV) is on disk: counted as saved ([`Session::saved`]).
-    Saved { call: Box<trunk_core::trunk::Call>, bytes: u64 },
+    /// A call's audio (`bytes`, as a WAV) is on disk, filed at `path` (its record's `call_num`): counted as saved ([`Session::saved`]).
+    Saved { call: Box<trunk_core::trunk::Call>, call_num: u64, path: String, bytes: u64 },
     /// Forget system `system`'s (none: every system's) talker aliases and
     /// radio registry, as `units` and `registry` say (deleted in Setup →
     /// Data): here, so nothing the session holds of them is saved after.
@@ -322,13 +332,15 @@ impl Ctx {
         version
     }
 
-    /// Whether the config as it is now (`now`) waits for the next Start:
-    /// told the browsers, with the phase, when that changes.
+    /// Whether the config as it is now (`now`) waits for the next Start, and which of its
+    /// storage settings for the app's next start: told the browsers, with the phase, when
+    /// that changes.
     pub fn restart_check(&self, now: &Config) {
         let need = self.run.lock().unwrap().as_ref().is_some_and(|run| now.needs_restart(run));
+        let app = now.storage.waits_for_app_start(&self.opened_storage);
         let mut p = self.phase.lock().unwrap();
-        if p.restart_needed != need {
-            p.restart_needed = need;
+        if p.restart_needed != need || p.app_restart != app {
+            (p.restart_needed, p.app_restart) = (need, app);
             publish(&self.hub, p.message());
         }
     }
@@ -345,7 +357,7 @@ impl Ctx {
         let mut p = self.phase.lock().unwrap();
         // (Starting: the config is the run's.)
         let restart_needed = p.restart_needed && !matches!(phase, Phase::Idle | Phase::Starting);
-        *p = PhaseInfo { phase, error, ended, restart_needed };
+        *p = PhaseInfo { phase, error, ended, restart_needed, app_restart: std::mem::take(&mut p.app_restart) };
         publish(&self.hub, p.message());
     }
 
@@ -378,6 +390,40 @@ impl Ctx {
                 self.set_phase(Phase::Idle, Some(e.clone()), false);
                 Err(e)
             }
+        }
+    }
+
+    /// The run whose stop flag is `run` stopped by a panic ([`Session::broken`]): started again,
+    /// the calls in progress lost at most, unless that happened [`CRASHES`] times in
+    /// [`CRASH_WINDOW`] (then it stays stopped, saying why: a panic each time is no recording
+    /// either). Not if it was stopped meanwhile, or another run started.
+    fn crashed(self: &Arc<Self>, run: Arc<AtomicBool>, why: String) {
+        let ctx = self.clone();
+        // (On a thread of its own: starting again stops the run, which joins the thread that crashed.)
+        let again = move || {
+            let again = {
+                let mut l = ctx.lifecycle.lock().unwrap();
+                if l.quitting || !l.recording.as_ref().is_some_and(|r| Arc::ptr_eq(&r.stop, &run)) {
+                    return;
+                }
+                let now = Instant::now();
+                l.crashes.retain(|&t| now.duration_since(t) < CRASH_WINDOW);
+                l.crashes.push(now);
+                l.crashes.len() <= CRASHES
+            };
+            if !again {
+                let mins = CRASH_WINDOW.as_secs() / 60;
+                log::error!("Recording stopped by a panic again, started again {CRASHES} times in {mins} minutes already: not started again");
+                ctx.set_phase(Phase::Idle, Some(format!("Stopped by a panic again (started again {CRASHES} times in {mins} minutes): {why}")), false);
+                return;
+            }
+            log::warn!("Recording started again after a panic");
+            if let Err(e) = ctx.begin_recording() {
+                log::error!("Recording couldn't start again after a panic: {e}");
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("restart".into()).spawn(again) {
+            log::error!("Recording couldn't start again after a panic: {e}");
         }
     }
 
@@ -462,29 +508,39 @@ impl Ctx {
     /// then has it so (no restart waits for it). One turned on that isn't part of it (off at
     /// Start) waits for the next Start, and the restart banner says so.
     pub fn live_systems(&self, old: &Config, now: &Config) {
-        let was = |id: SystemId| old.systems.iter().find(|s| s.id == id).map(|s| s.enabled).or_else(|| old.conventional.iter().find(|c| c.id == id).map(|c| c.enabled));
         let flips: Vec<(SystemId, String, bool)> = now
-            .systems
-            .iter()
-            .map(|s| (s.id, &s.short_name, s.enabled))
-            .chain(now.conventional.iter().map(|c| (c.id, &c.short_name, c.enabled)))
-            .filter(|&(id, _, on)| was(id) == Some(!on))
-            .map(|(id, name, on)| (id, name.clone(), on))
+            .system_ids()
+            .filter_map(|(id, name)| Some((id, name, now.system_enabled(id)?)))
+            .filter(|&(id, _, on)| old.system_enabled(id) == Some(!on))
+            .map(|(id, name, on)| (id, name.to_string(), on))
             .collect();
         // (Nothing switched: no lock taken. The engine thread edits the config too, a call sign heard.)
         for (id, name, on) in flips {
             match self.set_system_enabled(id, on) {
                 Ok(true) => {
                     log::info!("{name}: {} while recording goes on", if on { "recording again" } else { "not recording" });
-                    if let Some(run) = self.run.lock().unwrap().as_mut() {
-                        run.systems.iter_mut().filter(|s| s.id == id).for_each(|s| s.enabled = on);
-                        run.conventional.iter_mut().filter(|c| c.id == id).for_each(|c| c.enabled = on);
+                    // (The one field of a system the run takes live, and only when the engine did: see [`Config::live_parts`].)
+                    if let Some(sw) = self.run.lock().unwrap().as_mut().and_then(|run| run.system_enabled_mut(id)) {
+                        *sw = on;
                     }
                 }
                 Ok(false) => {}
                 Err(e) => log::info!("{name}: {e}"),
             }
         }
+    }
+
+    /// The `setSystemEnabled` command: system `id`'s switch (`enabled`, Setup's **Record**) set
+    /// to `on` and saved, as a config edit ([`edit_config`]); while recording it acts at once
+    /// ([`Ctx::live_systems`]). Err: no such system. Blocks (a config edit): not from async code.
+    pub fn switch_system(&self, id: SystemId, on: bool) -> Result<(), String> {
+        let mut found = false;
+        crate::server::edit_config(self, |c| {
+            if let Some(sw) = c.system_enabled_mut(id) {
+                (*sw, found) = (on, true);
+            }
+        })?;
+        if found { Ok(()) } else { Err(format!("no system has id {}", id.0)) }
     }
 
     /// End a running survey (frees its radio) and tell the browsers.
@@ -527,6 +583,8 @@ pub struct Lifecycle {
     pub survey: Option<crate::survey::SurveyRunner>,
     /// The recorder is exiting: nothing starts any more.
     quitting: bool,
+    /// When recording last stopped by a panic and was started again ([`Ctx::crashed`]).
+    crashes: Vec<Instant>,
 }
 
 pub struct Runner {
@@ -666,6 +724,52 @@ impl Runner {
 }
 
 /// Start recording with `cfg`. The engine thread reports the phase.
+/// A run's session, before it starts: on the platform's registry and monitor ([`Ctx::shared`]),
+/// which outlive the run, so its calls are numbered on from the last run's (#406); told the keys it
+/// decrypts with, the codec tables, and what earlier runs kept (units, heard codes, sharing, gains).
+fn run_session(ctx: &Arc<Ctx>, cfg: &Config, keys: Vec<trunk_app::config::LoadedKeys>, epoch_ms: f64) -> Result<Session, String> {
+    let names = ctx.names.lock().unwrap().clone();
+    let mut session = Session::on(ctx.shared.clone(), cfg.clone(), &names, epoch_ms, &|name| kept::read(&ctx.db, Kind::Bandplan, name), local_offset)?;
+    // (A gain the tuner found none better than, the radio unchanged since: small samples aren't a low gain.)
+    session.gain_tuned(ctx.tune.vouched());
+    if cfg.systems.iter().any(|s| s.share) {
+        session.set_recorder(&crate::directory::recorder_id());
+    }
+    // (Testing sharing on a short capture: share after this many seconds of decoding, not 5 minutes.)
+    if let Some(s) = std::env::var("TRUNK_PRO_SHARE_AFTER_S").ok().and_then(|v| v.parse::<f64>().ok()) {
+        session.share_after(s * 1000.0);
+    }
+    for k in keys {
+        for s in &k.skipped {
+            log::warn!("Key source {}: key left out: {s}", k.name);
+        }
+        let Some(ring) = k.ring else {
+            log::warn!("Key source {} is locked: unlock it in Setup → Recording to decrypt {}", k.name, k.systems.join(", "));
+            continue;
+        };
+        for w in ring.warnings() {
+            log::warn!("Key source {}: {w}", k.name);
+        }
+        let n = ring.keys().len();
+        log::info!("Key source {}: {n} encryption key{} loaded, for {}", k.name, if n == 1 { "" } else { "s" }, k.systems.join(", "));
+        for id in k.systems.iter().filter_map(|s| cfg.id_of(s)) {
+            session.set_keys(id, Some(ring.clone()));
+        }
+    }
+    // TETRA's speech codec: its tables (its owner's copy: none come with the app), as looked for
+    // now and again while it runs ([`crate::monitor`]): calls are recorded once they're found, and
+    // till then each TETRA system has a problem saying so (`noCodec`).
+    if cfg.active_systems().any(|s| s.is_tetra()) {
+        ctx.tetra_codec.look();
+    }
+    session.share_codecs(ctx.tetra_codec.tables());
+    session.load_units(&|id| kept::read_units(&ctx.db, id));
+    session.load_heard(&kept::read(&ctx.db, Kind::Heard, "").unwrap_or_default());
+    session.load_sharing(&kept::read(&ctx.db, Kind::Sharing, "").unwrap_or_default());
+    session.load_tune(&kept::read(&ctx.db, Kind::Tune, "").unwrap_or_default());
+    Ok(session)
+}
+
 pub fn start(ctx: Arc<Ctx>, mut cfg: Config) -> Result<Runner, String> {
     // Linked channel files are read afresh, so a spreadsheet's edits apply.
     if cfg.conventional.iter().any(|v| !v.channel_file.is_empty()) {
@@ -696,47 +800,7 @@ pub fn start(ctx: Arc<Ctx>, mut cfg: Config) -> Result<Runner, String> {
     // `now_ms` is the one plus the other (wall time that never jumps).
     let epoch_ms = crate::clock::unix_ms() as f64;
     let epoch_at = Instant::now();
-    let names = ctx.names.lock().unwrap().clone();
-    let mut session = Session::new(cfg.clone(), &names, epoch_ms, &|name| kept::read(&ctx.db, Kind::Bandplan, name), local_offset)?;
-    session.attach(ctx.shared.clone());
-    // (A gain the tuner found none better than, the radio unchanged since: small samples aren't a low gain.)
-    session.gain_tuned(ctx.tune.vouched());
-    if cfg.systems.iter().any(|s| s.share) {
-        session.set_recorder(&crate::directory::recorder_id());
-    }
-    // (Testing sharing on a short capture: share after this many seconds of decoding, not 5 minutes.)
-    if let Some(s) = std::env::var("TRUNK_PRO_SHARE_AFTER_S").ok().and_then(|v| v.parse::<f64>().ok()) {
-        session.share_after(s * 1000.0);
-    }
-    for k in keys {
-        for s in &k.skipped {
-            log::warn!("Key source {}: key left out: {s}", k.name);
-        }
-        let Some(ring) = k.ring else {
-            log::warn!("Key source {} is locked: unlock it in Setup → Recording to decrypt {}", k.name, k.systems.join(", "));
-            continue;
-        };
-        for w in ring.warnings() {
-            log::warn!("Key source {}: {w}", k.name);
-        }
-        let n = ring.keys().len();
-        log::info!("Key source {}: {n} encryption key{} loaded, for {}", k.name, if n == 1 { "" } else { "s" }, k.systems.join(", "));
-        for id in k.systems.iter().filter_map(|s| cfg.id_of(s)) {
-            session.set_keys(id, Some(ring.clone()));
-        }
-    }
-    // TETRA's speech codec: its tables (its owner's copy: none come with the app), as looked for
-    // now and again while it runs ([`crate::monitor`]): calls are recorded once they're found.
-    if cfg.active_systems().any(|s| s.is_tetra()) {
-        if let Some(e) = ctx.tetra_codec.look().problem {
-            log::warn!("TETRA calls are followed, not recorded, until the speech codec's tables are set up ({e})");
-        }
-    }
-    session.share_codecs(ctx.tetra_codec.tables());
-    session.load_units(&|id| kept::read_units(&ctx.db, id));
-    session.load_heard(&kept::read(&ctx.db, Kind::Heard, "").unwrap_or_default());
-    session.load_sharing(&kept::read(&ctx.db, Kind::Sharing, "").unwrap_or_default());
-    session.load_tune(&kept::read(&ctx.db, Kind::Tune, "").unwrap_or_default());
+    let session = run_session(&ctx, &cfg, keys, epoch_ms)?;
     ctx.plugins.start(&cfg, plugin_calls(&ctx), plugin_saves(&ctx), plugin_products(&ctx));
     let stop = Arc::new(AtomicBool::new(false));
     // Each source's samples queue for its own decoding thread ([`feed_source`]).
@@ -974,42 +1038,43 @@ pub fn load_names(shared: &trunk_app::stats::Shared, cfg: &Config, names: &NameL
 /// `center` until `stop`; `ctl`: retune and gain requests (the survey). A
 /// capture file plays at its own centre. Recording and the survey both
 /// start their sources this way. `takes`: which of the radios found it
-/// opens ([`Config::takes`]).
+/// opens ([`Config::takes`]; an RTL-SDR, Airspy, HydraSDR, bladeRF or
+/// HackRF: [`crate::radio::open_taken`]).
 pub(crate) fn spawn_source(src: &Source, takes: Takes, i: usize, center: f64, tx: SyncSender<SourceMsg>, stop: Arc<AtomicBool>, ctl: Option<Arc<sdr::Control>>, name: &str) -> std::io::Result<JoinHandle<()>> {
     let src = src.clone();
     let asked = src.gain();
     std::thread::Builder::new().name(name.to_string()).spawn(move || {
         // (A radio on the network by its server, `host:port`: Source::server.)
         let server = src.server();
-        let Source { kind, rate_hz, ppm, .. } = src;
+        let Source { id, kind, rate_hz, ppm, .. } = src;
         match kind {
             SourceKind::Rtlsdr { gain_db, agc, bias_tee, buf_len, buffers, .. } => {
-                sdr::run_with(i, rtl::RtlConfig { takes, server: server.clone(), center_hz: center as u64, rate_hz: rate_hz as u32, gain_db: (!agc).then_some(gain_db as f32), ppm, buf_len, buffers, bias_tee }, asked, tx, stop, ctl)
+                sdr::run_with(i, id, rtl::RtlConfig { takes, server: server.clone(), center_hz: center as u64, rate_hz: rate_hz as u32, gain_db: (!agc).then_some(gain_db as f32), ppm, buf_len, buffers, bias_tee }, asked, tx, stop, ctl)
             }
             SourceKind::Usrp { args, gain_db, agc, antenna, wire_format } => {
-                sdr::run_with(i, uhd::UsrpConfig { args, center_hz: center, rate_hz, gain_db, agc, antenna, ppm, wire_format }, asked, tx, stop, ctl)
+                sdr::run_with(i, id, uhd::UsrpConfig { args, center_hz: center, rate_hz, gain_db, agc, antenna, ppm, wire_format }, asked, tx, stop, ctl)
             }
-            SourceKind::Hackrf { serial, lna_db, vga_db, amp, bias_tee } => {
-                sdr::run_with(i, hackrf::HackrfConfig { serial, center_hz: center, rate_hz, gain: hackrf_stages(lna_db, vga_db, amp), bias_tee, ppm }, asked, tx, stop, ctl)
+            SourceKind::Hackrf { lna_db, vga_db, amp, bias_tee, .. } => {
+                sdr::run_with(i, id, hackrf::HackrfConfig { takes, center_hz: center, rate_hz, gain: hackrf_stages(lna_db, vga_db, amp), bias_tee, ppm }, asked, tx, stop, ctl)
             }
             SourceKind::Spyserver { iq_format, gain, digital_gain_db, .. } => {
-                sdr::run_with(i, spyserver::SpyserverConfig { server: server.clone().unwrap_or_default(), center_hz: center, rate_hz, format: iq_format, gain, digital_gain_db }, asked, tx, stop, ctl)
+                sdr::run_with(i, id, spyserver::SpyserverConfig { server: server.clone().unwrap_or_default(), center_hz: center, rate_hz, format: iq_format, gain, digital_gain_db }, asked, tx, stop, ctl)
             }
-            SourceKind::Airspy { serial, gains, bias_tee, packing } => {
-                sdr::run_with(i, airspy::AirspyConfig { lib: airspy::Lib::Airspy, serial, center_hz: center, rate_hz, gain: gains.gain(), bias_tee, packing, rf_port: 0, ppm }, asked, tx, stop, ctl)
+            SourceKind::Airspy { gains, bias_tee, packing, .. } => {
+                sdr::run_with(i, id, airspy::AirspyConfig { lib: airspy::Lib::Airspy, takes, center_hz: center, rate_hz, gain: gains.gain(), bias_tee, packing, rf_port: 0, ppm }, asked, tx, stop, ctl)
             }
-            SourceKind::Hydrasdr { serial, gains, bias_tee, packing, rf_port } => {
-                sdr::run_with(i, airspy::AirspyConfig { lib: airspy::Lib::Hydrasdr, serial, center_hz: center, rate_hz, gain: gains.gain(), bias_tee, packing, rf_port, ppm }, asked, tx, stop, ctl)
+            SourceKind::Hydrasdr { gains, bias_tee, packing, rf_port, .. } => {
+                sdr::run_with(i, id, airspy::AirspyConfig { lib: airspy::Lib::Hydrasdr, takes, center_hz: center, rate_hz, gain: gains.gain(), bias_tee, packing, rf_port, ppm }, asked, tx, stop, ctl)
             }
-            SourceKind::Bladerf { serial, bandwidth_hz, gain_db, agc, bias_tee } => {
-                sdr::run_with(i, bladerf::BladerfConfig { serial, center_hz: center, rate_hz, bandwidth_hz, gain_db, agc, bias_tee, ppm }, asked, tx, stop, ctl)
+            SourceKind::Bladerf { serial, bandwidth_hz, gain_db, agc, bias_tee, oversample, wire_format } => {
+                sdr::run_with(i, id, bladerf::BladerfConfig { serial, takes, center_hz: center, rate_hz, bandwidth_hz, gain_db, agc, bias_tee, oversample, wire_format, ppm }, asked, tx, stop, ctl)
             }
             SourceKind::Soapy { args, agc, gain_db, gains, antenna, settings } => {
                 let gains = gains.into_iter().collect();
-                sdr::run_with(i, soapy::SoapyConfig { args, center_hz: center, rate_hz, agc, gain_db, gains, antenna, settings, ppm }, asked, tx, stop, ctl)
+                sdr::run_with(i, id, soapy::SoapyConfig { args, center_hz: center, rate_hz, agc, gain_db, gains, antenna, settings, ppm }, asked, tx, stop, ctl)
             }
             SourceKind::File { path, realtime, format } => run_file(i, &path, rate_hz, realtime, SampleFormat::of(format, &path), tx, stop),
-            SourceKind::Stream { url } => sdr::run_with(i, stream::StreamConfig { url }, asked, tx, stop, ctl),
+            SourceKind::Stream { url } => sdr::run_with(i, id, stream::StreamConfig { url }, asked, tx, stop, ctl),
         }
     })
 }
@@ -1040,7 +1105,12 @@ pub(crate) fn run_file(source: usize, path: &str, rate_hz: f64, realtime: bool, 
         sent += (buf.len() / bps) as u64;
         let open = match format {
             SampleFormat::Cu8 => sink.bytes(sdr::Wire::Offset, &buf, 0, Instant::now()),
-            _ => sink.iq(&trunk_app::samples::to_iq(format, &buf), 0, Instant::now()),
+            SampleFormat::Cs16 => {
+                let mut v = sink.i16_buffer(buf.len() / 2);
+                v.vec().extend(trunk_app::samples::i16s(&buf));
+                sink.send(sdr::Block::I16 { iq: v, scale: I16Scale::BITS16 }, 0, Instant::now())
+            }
+            SampleFormat::Cf32 => sink.iq(&trunk_app::samples::to_iq(format, &buf), 0, Instant::now()),
         };
         if !open {
             return;
@@ -1110,13 +1180,18 @@ fn iq_live(session: &Session) -> crate::iq_capture::Live {
 /// radio's blocks are dropped there and counted ([`crate::sdr::Sink`]).
 const QUEUE_BLOCKS: usize = 256;
 
+/// Recording started again after a panic at most this many times in [`CRASH_WINDOW`] ([`Ctx::crashed`]).
+const CRASHES: usize = 3;
+const CRASH_WINDOW: Duration = Duration::from_secs(600);
+
 fn feed_source(feeder: Feeder, rx: mpsc::Receiver<SourceMsg>, ctl: mpsc::Sender<EngineCmd>, stop: Arc<AtomicBool>, epoch: (f64, Instant), air: Air, tap: Arc<crate::iq_capture::Tap>) {
     let now_ms = || epoch.0 + epoch.1.elapsed().as_secs_f64() * 1000.0;
     // An instant on the same clock (when a driver handed samples over).
     let at_ms = |at: Instant| epoch.0 + at.saturating_duration_since(epoch.1).as_secs_f64() * 1000.0;
-    // (An Airspy's real samples become IQ here, on this thread: decoding time too.)
+    // (An Airspy's real samples go to the channelizer as they are: its FFT makes them I/Q.)
     let mut rx = Inbox::new(rx);
     rx.timed(feeder.busy());
+    rx.keep_real();
     let take = |m: SourceMsg| match m {
         SourceMsg::Samples { source, block, dropped, queue_lost, queued, mut slot, at } => {
             debug_assert_eq!(source, feeder.source());
@@ -1126,11 +1201,10 @@ fn feed_source(feeder: Feeder, rx: mpsc::Receiver<SourceMsg>, ctl: mpsc::Sender<
             feeder.queue_lost(queue_lost);
             air.keep_up(&stop);
             tap.samples(&block, dropped, at);
-            match &block {
-                Block::U8(b) => feeder.push(b, dropped, at_ms(at)),
-                Block::Iq(b) => feeder.push_iq(b, dropped, at_ms(at)),
-                Block::Real16(_) => unreachable!("the inbox makes them I/Q"),
-                Block::Audio { samples, channels } => feeder.push_audio(samples, *channels, dropped, at_ms(at)),
+            match (&block, block.iq()) {
+                (_, Some(iq)) => feeder.push_iq(iq, dropped, at_ms(at)),
+                (Block::Audio { samples, channels }, None) => feeder.push_audio(samples, *channels, dropped, at_ms(at)),
+                (_, None) => {}
             }
             air.fed(block.len() as u64 + dropped);
         }
@@ -1139,6 +1213,7 @@ fn feed_source(feeder: Feeder, rx: mpsc::Receiver<SourceMsg>, ctl: mpsc::Sender<
             tap.tuned(center_hz, gap);
             feeder.quiet(gap);
         }
+        SourceMsg::Reopened => feeder.reopened(),
         m => {
             let _ = ctl.send(EngineCmd::Source(m));
         }
@@ -1224,6 +1299,8 @@ fn engine_thread(ctx: Arc<Ctx>, cfg: Config, mut session: Session, queues: Vec<m
     let taps = ctx.iq.session_began(&cfg);
     ctx.iq.set_rules(crate::iq_rules::spawn(ctx.clone(), &cfg));
     session.want_facts = ctx.iq.has_rules();
+    // A decoding thread's panic, if one had one (the engine's own are caught in it: [`Session::broken`]).
+    let crash: Arc<std::sync::OnceLock<String>> = Default::default();
     let feeders: Vec<JoinHandle<()>> = queues
         .into_iter()
         .enumerate()
@@ -1235,8 +1312,13 @@ fn engine_thread(ctx: Arc<Ctx>, cfg: Config, mut session: Session, queues: Vec<m
                 at_ms[i].store(u64::MAX, Ordering::Relaxed);
             }
             let air = Air { at_ms: at_ms.clone(), me: i, rate_hz: src.rate_hz, samples: Default::default(), paced };
-            let tap = taps[i].clone();
-            std::thread::Builder::new().name(format!("dsp-{i}")).spawn(move || feed_source(f, q, ctl, stop, epoch, air, tap)).expect("thread")
+            let (tap, crash) = (taps[i].clone(), crash.clone());
+            let run = move || {
+                if let Err(e) = trunk_core::panics::caught(|| feed_source(f, q, ctl, stop, epoch, air, tap)) {
+                    let _ = crash.set(e);
+                }
+            };
+            std::thread::Builder::new().name(format!("dsp-{i}")).spawn(run).expect("thread")
         })
         .collect();
     // (The finishers' too: they tell it which calls were kept.)
@@ -1251,7 +1333,7 @@ fn engine_thread(ctx: Arc<Ctx>, cfg: Config, mut session: Session, queues: Vec<m
         move |system: u16| (each.get(system as usize).copied().unwrap_or(all), ids.get(system as usize).copied())
     };
     let spool = ctx.spool.lock().unwrap().clone();
-    let encoder = plugins::Encoder::find(cfg.recording.m4a.encoder).map(|e| (e, cfg.recording.m4a.bitrate_kbps.clamp(8, 320)));
+    let encoder = plugins::Encoder::find(cfg.recording.m4a.encoder).map(|e| (e, cfg.recording.m4a.bitrate_kbps));
     if encoder.is_none() && cfg.recordings().iter().any(|r| r.archive_m4a) {
         log::warn!("{}", if cfg.recording.m4a.encoder == crate::config::M4aEncoder::None { "M4A encoding is off: calls are kept as WAV only" } else { "No M4A encoder found (install ffmpeg): calls are kept as WAV only" });
     }
@@ -1292,9 +1374,13 @@ fn engine_thread(ctx: Arc<Ctx>, cfg: Config, mut session: Session, queues: Vec<m
     let now_ms = || epoch.0 + epoch.1.elapsed().as_secs_f64() * 1000.0;
     let mut out = Vec::new();
     let mut ended_all = false;
-    loop {
+    // What stopped it if not Stop or its sources' end: a panic, in the engine or on this thread.
+    let crashed = trunk_core::panics::caught(|| loop {
         if stop.load(Ordering::Relaxed) {
-            break;
+            break None;
+        }
+        if let Some(why) = session.broken().or_else(|| crash.get().cloned()) {
+            break Some(why);
         }
         // (What the sources decoded meanwhile is collected below, every 20 ms at most.)
         // (What the sources decoded meanwhile is collected below, every 20 ms at most.)
@@ -1305,7 +1391,7 @@ fn engine_thread(ctx: Arc<Ctx>, cfg: Config, mut session: Session, queues: Vec<m
             next = rx.try_recv().ok();
         }
         if ended_all {
-            break;
+            break None;
         }
         // (The plugins can be swapped meanwhile: their settings changed. This iteration's, held by no lock.)
         let plugins = ctx.plugins.host();
@@ -1322,6 +1408,12 @@ fn engine_thread(ctx: Arc<Ctx>, cfg: Config, mut session: Session, queues: Vec<m
             ctx.clock.set_radio(session.radio_clocks());
             session.clock_sync = ctx.clock.sync_kind().map(str::to_string);
         }
+    })
+    .unwrap_or_else(Some);
+    if let Some(why) = &crashed {
+        log::error!("Recording stopped by a panic: {why}");
+        // (The sources stop, and with them their decoding threads.)
+        stop.store(true, Ordering::Relaxed);
     }
     *ctx.engine.lock().unwrap() = None;
     ctx.set_phase(Phase::Stopping, None, false);
@@ -1331,10 +1423,17 @@ fn engine_thread(ctx: Arc<Ctx>, cfg: Config, mut session: Session, queues: Vec<m
         let _ = f.join();
     }
     ctx.iq.session_ended();
-    session.correct_wall_clock(wall_less(now_ms()));
-    session.poll(now_ms(), &mut out);
-    session.finish(&mut out);
-    deliver(&ctx, &mut out, ctx.plugins.host().as_deref(), &rules, &fin);
+    // (After a panic the calls in progress are saved if they can be: the engine's state is the panic's.)
+    let ended = trunk_core::panics::caught(|| {
+        session.correct_wall_clock(wall_less(now_ms()));
+        session.poll(now_ms(), &mut out);
+        session.finish(&mut out);
+        deliver(&ctx, &mut out, ctx.plugins.host().as_deref(), &rules, &fin);
+    });
+    if let Err(e) = ended {
+        log::error!("Calls in progress lost: {e}");
+        out.clear();
+    }
     drop(fin_tx);
     for f in finishers {
         let _ = f.join();
@@ -1354,7 +1453,10 @@ fn engine_thread(ctx: Arc<Ctx>, cfg: Config, mut session: Session, queues: Vec<m
     }
     ctx.clock.recording(None);
     stop.store(true, Ordering::Relaxed);
-    ctx.set_phase(Phase::Idle, None, ended_all);
+    ctx.set_phase(Phase::Idle, crashed.as_ref().map(|why| format!("Stopped by a panic: {why}")), ended_all);
+    if let Some(why) = crashed {
+        ctx.crashed(stop, why);
+    }
 }
 
 /// One command for the running session. True when it was its last source's end.
@@ -1393,7 +1495,7 @@ fn command(ctx: &Ctx, session: &mut Session, c: EngineCmd, now_ms: f64, out: &mu
         EngineCmd::Shared { short_name, result } => session.share_done(&short_name, now_ms, result),
         EngineCmd::GainTuned(source) => session.gain_tuned(source),
         EngineCmd::Lost(l) => session.lost_by_platform(*l, out),
-        EngineCmd::Saved { call, bytes } => session.saved(&call, bytes),
+        EngineCmd::Saved { call, call_num, path, bytes } => session.saved(&call, call_num, &path, bytes),
         EngineCmd::Forget { system, units, registry, done } => {
             if units {
                 session.forget_units(system);
@@ -1629,7 +1731,7 @@ fn finish_one(ctx: &Ctx, dir: &Path, spool: Option<&crate::spool::Spool>, mut f:
     // (After the call is listed: what was made of it while it ran goes on its entry.)
     ctx.products.concluded(ctx, f.system_id.unwrap_or(SystemId(f.record.system_id)), &f.rel, &f.record, keep_json);
     ctx.iq.fact(crate::iq_rules::Fact { on: "call.end", facts: crate::iq_rules::call_facts(&f.record) });
-    let _ = told.send(EngineCmd::Saved { call: Box::new(f.call.clone()), bytes });
+    let _ = told.send(EngineCmd::Saved { call: Box::new(f.call.clone()), call_num: f.record.call_num, path: call.path.clone(), bytes });
     ctx.plugins.archive.expect(&f.rel, &to_plugins.takers, r, &base, spooled.as_deref(), Some(wav_written), Some(f.record.stop_time_ms.max(0) as u64));
     if let Some(h) = host {
         // (A plugin that can't be given it after all, its scope having changed since, has skipped it.)
@@ -1958,6 +2060,24 @@ mod live_tests {
     use crate::sdr::Preset;
     use serde_json::json;
 
+    /// Recording stopped and started again (Stop/Start, or a change in Setup that restarts it) is a
+    /// new run on the same platform: its calls are numbered on from the last run's (#406). What the
+    /// platform keeps past a run (the radio registry's tones, the plugins, the web) keeps calls by
+    /// their numbers, so a run numbering from 1 again had a later call taken for an earlier one.
+    #[test]
+    fn a_run_started_again_numbers_its_calls_on() {
+        let cfg = crate::protocol_tests::conventional_config();
+        let dir = std::env::temp_dir().join(format!("trunk-pro-runs-{}", std::process::id()));
+        let ctx = crate::protocol_tests::ctx(cfg.clone(), &dir);
+        let first = run_session(&ctx, &cfg, Vec::new(), 1.75e12).unwrap();
+        let a = [first.call_ids().next(), first.call_ids().next()];
+        drop(first);
+        let second = run_session(&ctx, &cfg, Vec::new(), 1.75e12).unwrap();
+        let b = second.call_ids().next();
+        assert!(a.iter().all(|&a| b > a), "the second run's first call {b} after the first's {a:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A source of kind `kind` with the keys in `v`.
     fn src(kind: &str, mut v: serde_json::Value) -> Source {
         v["type"] = kind.into();
@@ -2049,6 +2169,10 @@ mod live_tests {
         // Not recording: nothing is told.
         ctx.lifecycle.lock().unwrap().recording = None;
         assert_eq!(ctx.set_system_enabled(a, false), Ok(false));
+        // The command: a system by its id, saved; an id no system has, refused.
+        ctx.switch_system(b, true).unwrap();
+        assert_eq!(ctx.config.lock().unwrap().system_enabled(b), Some(true));
+        assert!(ctx.switch_system(SystemId(99), true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2676,5 +2800,36 @@ mod product_tests {
         assert_eq!(stored(&ctx, &rel), [was("page", "pager", "MEDIC 9")]);
         let listed = ctx.recent.lock().unwrap()[0].clone();
         assert_eq!((listed.audio, listed.products.len()), (false, 1));
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    /// A cs16 capture comes as 16-bit blocks, its values as they are in the file; a cf32 one as float.
+    #[test]
+    fn a_16_bit_capture_comes_as_16_bit_blocks() {
+        let dir = std::env::temp_dir().join(format!("trunk-pro-file-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let values: [i16; 6] = [-32768, 32767, 1, -1, 300, -300];
+        let cs16 = dir.join("x.cs16");
+        fs::write(&cs16, values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        let cf32 = dir.join("x.cf32");
+        fs::write(&cf32, [0.5f32, -0.25].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        let first = |path: &std::path::Path, format| {
+            let (tx, rx) = mpsc::sync_channel(8);
+            run_file(0, path.to_str().unwrap(), 1e6, false, format, tx, Arc::default());
+            rx.try_iter().find_map(|m| match m {
+                SourceMsg::Samples { block, .. } => Some(block),
+                _ => None,
+            })
+        };
+        match first(&cs16, SampleFormat::Cs16) {
+            Some(Block::I16 { iq, scale: I16Scale::BITS16 }) => assert_eq!(&iq[..], &values),
+            _ => panic!("cs16: not 16-bit"),
+        }
+        assert!(matches!(first(&cf32, SampleFormat::Cf32), Some(Block::Iq(iq)) if iq[..] == [trunk_core::Complex32::new(0.5, -0.25)]));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

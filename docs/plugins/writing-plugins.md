@@ -255,6 +255,7 @@ works from any thread.
 | `host.info(…)`, `warn`, `error`, `debug` | `log` | In the plugin's log in the interface and in the recorder's log, prefixed with its id. `debug` lines are dropped |
 | `host.status(State::Warning, "OpenMHz is down; 12 calls queued")` | `status` | On its card, until the next status: `Ok`, `Warning` or `Error` |
 | `host.notice("token", State::Warning, "The API key was refused")`, `host.clear_notice("token")` | `notice` | What stays true while it runs (a setting to fix), under the status: a later `status` doesn't hide it. One per key (since SDK 0.16.0) |
+| `host.alert(Alert { title: "Emergency".into(), text, short_name, talkgroup: Some(tg), ..Default::default() })` | `alert` | On the recorder's event feed, for everyone watching it (View too) and for apps: something to know now, like an emergency or a rule matched. Name the system, talkgroup and call it's about, so a click opens it ([protocol](../developer/plugins/protocol.md#alert)) |
 | `host.call_result(path, Outcome::Ok, "", url)` | `call.result` | What became of a recorded call: `Ok`, `Skipped` (deliberately not handled) or `Failed`, a message and optionally a URL. `call_result_took` also says how long your work on it took ([below](#what-becomes-of-a-call)) |
 | `host.metrics(&Metrics { … })` | `metrics` | On the Health tab: queue depth, retries, in flight, bytes sent, latency, the services it talks to (up, degraded, down), and any figures of its own. `CallQueue` sends these for you |
 | `host.calls(CallsQuery { … })` | `calls.query` | Recorded calls, asked of the recorder ([below](#recorded-calls)) |
@@ -341,16 +342,16 @@ Add the crate, and `schemars` for the settings form:
 
 ```toml
 [dependencies]
-trunk-recorder-plugin = "0.22.0"
+trunk-recorder-plugin = "0.23.0"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ```
 
-Use the latest version on [crates.io](https://crates.io/crates/trunk-recorder-plugin) (0.22.0 when
+Use the latest version on [crates.io](https://crates.io/crates/trunk-recorder-plugin) (0.23.0 when
 this was written). The recorder's
 [CHANGELOG](https://github.com/TrunkRecorder/trunk-recorder-pro/blob/main/CHANGELOG.md) notes each SDK release beside
-the recorder's, and says what a plugin must change. Both sides ignore what they don't know, so a
+the recorder's, and [Updating a plugin or an app](../developer/updating.md) is the checklist of what a plugin must change for each. Both sides ignore what they don't know, so a
 plugin built on an older SDK keeps running on a newer recorder while `API_VERSION` stays 1; rebuild
 for the newer topics and fields. From 0.20.0 that holds for names as well: a kind, reason or mode a
 newer recorder adds reads as `Other` (or none), and the message it came in is still delivered. A plugin built on an SDK older than 0.5.0 must be rebuilt (systems
@@ -767,11 +768,11 @@ mod tests {
 |---|---|
 | `testing::temp_dir(name)` | A fresh, empty folder |
 | `testing::hello(dir, config)` | A `hello` with your settings as JSON, and one P25 system, `sys1` (index 0, id 0, no sites). Its settings for that system are `hello.systems[0].config`; push another `SystemInfo` to `hello.systems` for more. The data folder is `dir/data`. Calls come as WAV and M4A; set `hello.audio_formats = vec!["wav".into()]` for a recorder with no M4A encoder |
-| `testing::call(dir, short_name, tg)` | A 3-second call (`audio_ms()` 3000) on system 0, with its files written under `dir`: the JSON, a silent WAV, and a placeholder M4A in `files.m4a` (not real audio). Set `files.m4a = None` for a call that couldn't be encoded; `system` and `call.system_id` for another system; `call.sites` for the sites that heard it |
+| `testing::call(dir, short_name, tg)` | A 3-second call (`audio_ms()` 3000) on system 0, with its files written under `dir`: the JSON, a silent WAV, and a placeholder M4A in `files.m4a` (not real audio). Set `files.m4a = None` for a call that couldn't be encoded; `system` and `call.system_id` for another system; `call.copies` for the sites that heard it |
 | `testing::run::<P>(messages)` | Runs the plugin on the messages, then ends its input, so `shutdown` runs, and returns an `Output` |
 | `out.ready()` | It started: its settings were good |
 | `out.exit_code` | `EXIT_CONFIG` (78) if `start` refused the settings |
-| `out.results()`, `out.logs()`, `out.status()`, `out.metrics()`, `out.notices()` | What it reported (`notices()`: those still standing, by key). `out.messages` has every message it sent |
+| `out.results()`, `out.logs()`, `out.status()`, `out.metrics()`, `out.notices()`, `out.alerts()` | What it reported (`notices()`: those still standing, by key). `out.messages` has every message it sent |
 | `testing::capture()` | A `Host` that keeps what it's sent, for testing a part of your plugin (like a `CallQueue`) on its own. `captured.output()` reads it back |
 | `testing::MockServer` | A web server on 127.0.0.1 ([below](#testing-against-a-server)) |
 

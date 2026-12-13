@@ -5,7 +5,7 @@
 
 use serde_json::{json, Value};
 use trunk_core::metrics;
-use trunk_core::trunk::{heard_code, Call, CallLoss, ChannelKind, Engine, Event, Identity, LiveAudio, NoteLevel, NotRecorded, NotSaved, ProtocolStatus, SystemId, TapSet};
+use trunk_core::trunk::{heard_code, Call, CallLoss, ChannelKind, Engine, EngineConfig, Event, Identity, LiveAudio, NoteLevel, NotRecorded, NotSaved, ProtocolStatus, SystemId, TapSet};
 
 use crate::facts::CallFacts;
 use crate::filename;
@@ -13,9 +13,10 @@ use sdr_core::clock::{ClockConfig, ClockEvent, SampleClock};
 use crate::log::{Body, CallState, CallTag, Level, LogSystem, Record};
 use crate::heard::HeardCodes;
 use crate::saving::Saved;
-use trunk_core::Complex32;
+use trunk_core::dsp::iq16::I16Scale;
+use trunk_core::dsp::iq_slice::IqSlice;
 
-use crate::config::{Config, SourceKind};
+use crate::config::{Config, SampleFormat, SourceKind};
 use crate::stats::{NameBook, Rollup, SampleMeter, Shared, Stats, Topics};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::collections::VecDeque;
@@ -92,11 +93,12 @@ fn decode_rate(at: &mut (f64, f64, u64), y: &trunk_core::trunk::SiteStatus) -> O
         *at = (y.now_s, y.air_s, y.good);
         return None;
     }
-    if y.now_s - t0 < RATE_EVERY_S || y.air_s - a0 < crate::problems::RATE_AIR_MIN_S {
+    if y.now_s - t0 < RATE_EVERY_S {
         return None;
     }
+    let per_s = crate::problems::on_air_rate((y.good - n0) as f64, y.air_s - a0)?;
     *at = (y.now_s, y.air_s, y.good);
-    Some(((y.good - n0) as f64 / (y.air_s - a0), y.good - n0))
+    Some((per_s, y.good - n0))
 }
 
 /// Trunk Recorder's status summary comes this often (engine time), s.
@@ -105,6 +107,9 @@ const STATUS_EVERY_S: f64 = 200.0;
 /// the air at least [`crate::problems::RATE_AIR_MIN_S`] of it ([`trunk_core::trunk::SiteStatus::air_s`]:
 /// a quiet Capacity Plus site is judged when it next keys up, not as decoding nothing).
 const RATE_EVERY_S: f64 = 10.0;
+/// A control channel's clock standing still this long, ms by the caller's clock, has stopped:
+/// plugins hear of it within two of their statuses.
+const CLOCK_STOPPED_MS: f64 = 10_000.0;
 /// Every series' running totals go to plugins this often, ms.
 const TOTALS_EVERY_MS: f64 = 10_000.0;
 /// A running source that sends nothing for this long is fed silence in its
@@ -121,7 +126,9 @@ const RATE_WINDOW_MS: f64 = 5000.0;
 /// measured over, ms: a scanner feed at 16 kb/s sends 0.7 s of audio at a time, up to 1.6 s apart,
 /// which over 5 s is ±20 % from one window to the next, over 30 s under 3 %. (Quiet this long, a
 /// stream is down: its reader connects again once it's been quiet for `Silence::SLOW`, 10 s, which
-/// trunk-pro's stream tests hold longer than this.)
+/// trunk-pro's stream tests hold longer than this. A radio's server, quiet for `Silence::LINK`, 3 s,
+/// is connected to again: what that missed is filled in here once 5 s have passed, otherwise the
+/// clock re-anchors to it.)
 pub const BURSTY_QUIET_MS: f64 = 5000.0;
 const BURSTY_RATE_MS: f64 = 30_000.0;
 
@@ -130,17 +137,26 @@ const BURSTY_RATE_MS: f64 = 30_000.0;
 /// clock is fitted ([`ClockFit`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Delivery {
-    /// A radio's: blocks every few ms, made by its own clock; arriving late, they were lost.
+    /// A radio on this computer: blocks every few ms, made by its own clock; arriving late, they were lost.
     #[default]
     Steady,
-    /// Over a link that loses none and sends in bursts, as they come to its server (a stream's):
-    /// late is only late.
+    /// A stream's audio, sent in bursts as it comes to its server: late is only late.
     Bursty,
+    /// A radio over the network ([`crate::config::Source::on_network`]), behind `rtl_tcp`, a SpyServer
+    /// or SoapyRemote: judged as [`Delivery::Bursty`], as TCP holds its samples up now and then (a
+    /// retransmit, a queue in a router or in either computer). Samples the server dropped are its
+    /// driver's to report (a SpyServer's skipped messages, SoapyRemote's overflows); how late they
+    /// came is measured (the link's delay), and a steady shortfall looked for ([`Shortfall`]).
+    Link,
 }
 
 impl Delivery {
     fn of(s: &crate::config::Source) -> Delivery {
-        if s.audio() { Delivery::Bursty } else { Delivery::Steady }
+        match () {
+            _ if s.audio() => Delivery::Bursty,
+            _ if s.on_network() => Delivery::Link,
+            _ => Delivery::Steady,
+        }
     }
 
     /// Quiet this long, ms of wall clock, it's filled in with silence ([`Feeder::idle`]), and its
@@ -148,7 +164,7 @@ impl Delivery {
     fn quiet_ms(self) -> f64 {
         match self {
             Delivery::Steady => QUIET_MS,
-            Delivery::Bursty => BURSTY_QUIET_MS,
+            Delivery::Bursty | Delivery::Link => BURSTY_QUIET_MS,
         }
     }
 
@@ -156,14 +172,14 @@ impl Delivery {
     fn rate_ms(self) -> f64 {
         match self {
             Delivery::Steady => RATE_WINDOW_MS,
-            Delivery::Bursty => BURSTY_RATE_MS,
+            Delivery::Bursty | Delivery::Link => BURSTY_RATE_MS,
         }
     }
 
     fn clock(self, rate: f64) -> SampleClock {
         match self {
             Delivery::Steady => SampleClock::new(rate),
-            Delivery::Bursty => SampleClock::with_config(rate, BURSTY_CLOCK),
+            Delivery::Bursty | Delivery::Link => SampleClock::with_config(rate, BURSTY_CLOCK),
         }
     }
 }
@@ -322,6 +338,13 @@ struct SourceStats {
     released: bool,
     /// The newest buffer's arrival (ms) and the samples to its end.
     arrived: Option<(f64, u64)>,
+    /// Its sample clock's count ([`ClockFit::samples`]) at that buffer's end: what's filled in since is
+    /// beyond it.
+    clock_at_arrival: u64,
+    /// Its radio was opened again since that buffer ([`Feeder::reopened`]).
+    reopened: bool,
+    /// The latest its samples came over the network since the minute's summary, ms ([`ClockFit::observe`]).
+    late_ms: Option<f64>,
     /// Where each window since its rate's span began ended: arrival (ms) and samples
     /// ([`Delivery::rate_ms`]).
     rate_marks: VecDeque<(f64, u64)>,
@@ -375,7 +398,7 @@ impl Peak {
     }
 }
 
-/// A thread's time spent decoding ([`Feeder::push`], and an Airspy's samples made I/Q:
+/// A thread's time spent decoding ([`Feeder::push_iq`], and an Airspy's samples made I/Q:
 /// [`Busy::begin`] / [`Busy::end`] around each; the browser build's one thread, [`Busy::add`]):
 /// the work done, and the work under way since when. So it can be read at any instant, work under
 /// way included, and a share of time read between two instants is of work in those instants
@@ -506,13 +529,19 @@ const MINUTE_MS: f64 = 60_000.0;
 /// near the point where it can't keep up, though nothing was lost.
 const DECODING_NEAR_PCT: f64 = 80.0;
 const QUEUE_NEAR_PCT: f64 = 50.0;
+/// A radio over the network whose samples came this late or more in a minute, ms, has it said in
+/// the minute's summary ([`minute_summary`]): more than one TCP retransmit (Linux waits 200 ms at
+/// the least before one), a link or a server that held them up.
+const LATE_TOLD_MS: f64 = 250.0;
 
 /// A source's minute as the log says it: the samples it lost, by where ([`LossKind`]), and how its
 /// decoding kept up (`decoding_pct`, the share of the time its decoding thread was busy;
 /// `queue_pct`, its queue at its fullest; `waited_ms`, the longest a block took from its driver to
-/// decoding). Nothing when nothing was lost and decoding kept well up. What each kind points at is
-/// a likely cause, not a finding: an unreported shortfall is only what the sample clock shows.
-fn minute_summary(title: &str, rate_hz: f64, lost: Lost, decoding_pct: Option<f64>, queue_pct: Option<f64>, waited_ms: f64) -> Option<(Level, String)> {
+/// decoding; `late_ms`, the latest a radio over the network's samples came, [`ClockFit::observe`]).
+/// Nothing when nothing was lost, decoding kept well up and its samples came no later than
+/// [`LATE_TOLD_MS`]. What each kind points at is a likely cause, not a finding: an unreported
+/// shortfall is only what the sample clock shows.
+fn minute_summary(title: &str, rate_hz: f64, lost: Lost, decoding_pct: Option<f64>, queue_pct: Option<f64>, waited_ms: f64, late_ms: Option<f64>) -> Option<(Level, String)> {
     let ms = |n: u64| n as f64 / rate_hz * 1000.0;
     let mut how = vec![decoding_pct.map_or("decoding time not measured".to_string(), |p| format!("decoding kept its thread busy {p:.0} % of the time"))];
     if let Some(q) = queue_pct {
@@ -520,10 +549,16 @@ fn minute_summary(title: &str, rate_hz: f64, lost: Lost, decoding_pct: Option<f6
         how.push(format!("blocks waited up to {waited_ms:.0} ms"));
     }
     let how = how.join(", ");
+    let late = late_ms.filter(|&l| l >= LATE_TOLD_MS).map(|l| format!("its samples came up to {l:.0} ms late, the network or its server holding them up (late, not lost)"));
     if lost.total() == 0 {
         let near = decoding_pct.is_some_and(|p| p >= DECODING_NEAR_PCT) || queue_pct.is_some_and(|q| q >= QUEUE_NEAR_PCT);
-        return near.then(|| (Level::Info, format!("{title}: nothing lost in the last minute, but {how}: close to dropping samples")));
+        let said: Vec<String> = [near.then(|| format!("{how}: close to dropping samples")), late].into_iter().flatten().collect();
+        return (!said.is_empty()).then(|| (Level::Info, format!("{title}: nothing lost in the last minute, but {}", said.join("; and "))));
     }
+    let how = match late {
+        Some(late) => format!("{how}; {late}"),
+        None => how,
+    };
     let kinds: Vec<LossKind> = LossKind::ALL.into_iter().filter(|&k| lost.get(k) > 0).collect();
     let parts: Vec<String> = kinds.iter().map(|&k| format!("{:.0} ms {}", ms(lost.get(k)), k.counted())).collect();
     // What the biggest share points at: every kind tied for it, when more than one is.
@@ -562,26 +597,95 @@ struct ClockFit {
     stepped: bool,
     /// Samples lost unreported, not yet taken.
     unreported: u64,
+    /// A radio over the network's samples that never come ([`Shortfall`]); none for any other source.
+    shortfall: Option<Shortfall>,
 }
 
-/// A bursty link's clock fit ([`Delivery::Bursty`]): a stream's server sends what it has as it has
-/// it, a second's buffering either way being nothing out of the way; and a step is the link's
-/// delay, not samples lost.
+/// The most a radio's crystal is off, ppm: a cheap RTL-SDR's is some tens, a TCXO's 1 or 2. A radio
+/// over the network whose samples come slower than this allows is losing them on the way
+/// ([`Shortfall`]), and its clock's rate isn't its crystal's ([`ClockFit::ppm`]).
+const CRYSTAL_PPM: f64 = 1000.0;
+/// [`Shortfall`]'s span, s, the spans its least lag must rise in, running, and the least rise
+/// counted, s (a span's least lag is the link at its best in it: a few ms of jitter).
+const SHORTFALL_SPAN_S: f64 = 30.0;
+const SHORTFALL_SPANS: u32 = 3;
+const SHORTFALL_MIN_S: f64 = 0.02;
+
+/// A radio over the network's samples that never come, nobody saying so (an `rtl_tcp` server, a
+/// SpyServer or the radio behind either dropping them; the link too slow for the stream): its
+/// clock, fitted loosely ([`BURSTY_CLOCK`]), takes a steady shortfall for a slow crystal and counts
+/// none of it. So it's looked for here, against the radio's own rate: each span's least lag (wall
+/// time less the samples' time at that rate: the link at its best in it) rising by more than a
+/// crystal allows ([`CRYSTAL_PPM`]), [`SHORTFALL_SPANS`] spans running, is samples missing, and those
+/// rises are. A delay that lasts raises one span, not three, and fills for gaps (reported losses,
+/// quiet spells, reconnects) lower it: neither counts.
+#[derive(Default, Clone)]
+struct Shortfall {
+    /// The span under way: when it began (s) and its least lag (s).
+    span: Option<(f64, f64)>,
+    /// The last span's least lag.
+    last: Option<f64>,
+    /// Spans running whose least lag rose more than a crystal allows, and their rises not yet counted (s).
+    rising: u32,
+    pending_s: f64,
+}
+
+impl Shortfall {
+    /// `n` samples so far (filled gaps included) at `rate`, the last of them come at `t` (s). The
+    /// samples found missing, s of them, as a span closes on the [`SHORTFALL_SPANS`]th rise running
+    /// (all of them) or one after it.
+    fn observe(&mut self, n: u64, t: f64, rate: f64) -> f64 {
+        let lag = t - n as f64 / rate;
+        let (began, least) = self.span.get_or_insert((t, lag));
+        *least = least.min(lag);
+        if t - *began < SHORTFALL_SPAN_S {
+            return 0.0;
+        }
+        let (began, least) = (*began, *least);
+        self.span = None;
+        let Some(last) = self.last.replace(least) else { return 0.0 };
+        let rise = least - last - CRYSTAL_PPM * 1e-6 * (t - began);
+        if rise < SHORTFALL_MIN_S {
+            (self.rising, self.pending_s) = (0, 0.0);
+            return 0.0;
+        }
+        self.rising += 1;
+        self.pending_s += rise;
+        if self.rising < SHORTFALL_SPANS {
+            return 0.0;
+        }
+        std::mem::take(&mut self.pending_s)
+    }
+}
+
+/// A bursty link's clock fit ([`Delivery::Bursty`]): a server sends what it has as it has it, and
+/// TCP holds it up now and then, a second's buffering either way being nothing out of the way; and
+/// a step is the link's delay, not samples lost.
 const BURSTY_CLOCK: ClockConfig = ClockConfig { window_s: 5.0, tau_min_s: 30.0, tau_max_s: 600.0, step_threshold_s: 1.0, step_windows: 3 };
 
 impl ClockFit {
-    /// The samples so far, come as `delivery` has them, ended at `at_ms` on the wall clock.
-    fn observe(&mut self, at_ms: f64, epoch_ms: f64, rate: f64, delivery: Delivery) {
+    /// The samples so far, come as `delivery` has them, ended at `at_ms` on the wall clock. How late
+    /// they came, ms: after the time the clock has for the last of them, which follows its
+    /// earliest arrivals (for a source over the network, the link at its best). A delay that lasts
+    /// fades from it as the clock follows it (over its time constant, 30 s to 10 min for a bursty
+    /// source) or re-anchors to it (one of over 1 s).
+    fn observe(&mut self, at_ms: f64, epoch_ms: f64, rate: f64, delivery: Delivery) -> Option<f64> {
         if !self.live {
-            return;
+            return None;
         }
+        let t = (at_ms - epoch_ms) / 1000.0;
         let clock = self.clock.get_or_insert_with(|| delivery.clock(rate));
-        if let Some(ClockEvent::Step { offset_s, .. }) = clock.observe(self.samples, (at_ms - epoch_ms) / 1000.0) {
+        if let Some(ClockEvent::Step { offset_s, .. }) = clock.observe(self.samples, t) {
             self.stepped = true;
             if offset_s > 0.0 && delivery == Delivery::Steady {
                 self.unreported += (offset_s * rate).round() as u64;
             }
         }
+        let late = (t - clock.time_of(self.samples)).max(0.0) * 1000.0;
+        if let Some(missing) = self.shortfall.as_mut().map(|f| f.observe(self.samples, t, rate)) {
+            self.unreported += (missing * rate).round() as u64;
+        }
+        Some(late)
     }
 
     /// The offset to set (wall time less sample time, s), when it moved, and
@@ -596,9 +700,11 @@ impl ClockFit {
         Some((next, std::mem::take(&mut self.stepped)))
     }
 
-    /// The radio's measured crystal error, ppm (positive: fast), once it has run a while.
+    /// The radio's measured crystal error, ppm (positive: fast), once it has run a while. None for a
+    /// radio over the network whose rate is past any crystal's ([`CRYSTAL_PPM`]): that is samples
+    /// missing ([`Shortfall`], counted as unreported) or made up, not its crystal.
     fn ppm(&self) -> Option<f64> {
-        self.clock.as_ref().filter(|c| c.tau() > 8.0).map(SampleClock::ppm)
+        self.clock.as_ref().filter(|c| c.tau() > 8.0).map(SampleClock::ppm).filter(|p| self.shortfall.is_none() || p.abs() <= CRYSTAL_PPM)
     }
 }
 
@@ -630,39 +736,64 @@ impl Feeder {
         self.busy.clone()
     }
 
-    /// Raw u8 IQ; as [`Session::push`].
-    pub fn push(&self, bytes: &[u8], dropped: u64, at_ms: f64) {
-        self.busy.begin();
+    /// A block of `n` samples (a stream's: frames) after the `dropped` lost before it: those
+    /// counted, `feed` run (the engine, the meter), then the clock fed. Every push, of every
+    /// format, comes through here.
+    fn take(&self, n: u64, dropped: u64, at_ms: f64, feed: impl FnOnce()) {
         self.gap(dropped);
-        self.engine.push_u8(self.source, bytes);
-        self.meter.lock().unwrap().u8(bytes);
-        self.fed(bytes.len() as u64 / 2, at_ms);
+        feed();
+        self.fed(n, at_ms);
+    }
+
+    /// [`Feeder::take`], its time counted as this thread's decoding; a radio's block (`radio`)
+    /// after [`Feeder::resume`].
+    fn timed(&self, n: u64, dropped: u64, at_ms: f64, radio: bool, feed: impl FnOnce()) {
+        self.busy.begin();
+        if radio {
+            self.resume(n, at_ms);
+        }
+        self.take(n, dropped, at_ms, feed);
         self.busy.end();
     }
 
-    /// Float IQ; as [`Session::push_iq`].
-    pub fn push_iq(&self, iq: &[Complex32], dropped: u64, at_ms: f64) {
-        self.busy.begin();
-        self.gap(dropped);
-        self.engine.push_iq(self.source, iq);
-        self.meter.lock().unwrap().iq(iq);
-        self.fed(iq.len() as u64, at_ms);
-        self.busy.end();
+    /// A radio's samples in any format ([`IqSlice`]): `dropped`, the samples its driver knows it
+    /// lost before these (fed as silence, so time keeps up); `at_ms`, when the driver handed them
+    /// over, on `poll`'s clock. Into the engine and the sample meter (a real block's as the ADC's
+    /// own: its peak and clipping). Every radio's samples, of every format, come through here.
+    pub fn push_iq<'a>(&self, s: impl Into<IqSlice<'a>>, dropped: u64, at_ms: f64) {
+        let s = s.into();
+        if let IqSlice::Real16(_) = s {
+            // (Before the gap it may carry is filled: with real samples, as the channelizer takes.)
+            self.engine.real_samples(self.source);
+        }
+        self.timed(s.len() as u64, dropped, at_ms, true, || {
+            self.engine.push_iq(self.source, s);
+            self.meter.lock().unwrap().push_iq(s);
+        });
+    }
+
+    /// A capture's bytes in its `format`, as [`Feeder::push_iq`] takes them.
+    pub fn push_bytes(&self, format: SampleFormat, bytes: &[u8], dropped: u64, at_ms: f64) {
+        match format {
+            SampleFormat::Cu8 => self.push_iq(IqSlice::U8(bytes), dropped, at_ms),
+            SampleFormat::Cs16 => self.push_iq(IqSlice::I16(&crate::samples::i16s(bytes).collect::<Vec<_>>(), I16Scale::BITS16), dropped, at_ms),
+            SampleFormat::Cf32 => self.push_iq(&crate::samples::to_iq(format, bytes), dropped, at_ms),
+        }
     }
 
     /// A stream's audio ([`Source::audio`]), `channels` interleaved; as [`Feeder::push_iq`]. (A
     /// stream has no sample meter: that is of a radio's IQ.)
     pub fn push_audio(&self, audio: &[f32], channels: usize, dropped: u64, at_ms: f64) {
-        self.busy.begin();
-        self.gap(dropped);
-        self.engine.push_audio(self.source, audio, channels);
-        self.fed((audio.len() / channels.max(1)) as u64, at_ms);
-        self.busy.end();
+        let n = (audio.len() / channels.max(1)) as u64;
+        // (No [`Feeder::resume`]: a stream's server sends what it has kept of the last seconds as
+        // it's connected to again, which is what it missed; silence before it would put that time
+        // in twice and run its clock ahead.)
+        self.timed(n, dropped, at_ms, false, || self.engine.push_audio(self.source, audio, channels));
     }
 
     /// Of the samples lost before the next block (its `dropped`), `n` the queue to this thread
     /// had no room for: its decoding fell behind, not the driver.
-    /// (Counted with the next block's `dropped`, in [`Feeder::push`].)
+    /// (Counted with the next block's `dropped`, in [`Feeder::push_iq`].)
     pub fn queue_lost(&self, n: u64) {
         if n > 0 {
             self.queue_lost.fetch_add(n, Ordering::Relaxed);
@@ -687,15 +818,28 @@ impl Feeder {
         s.samples += n;
         s.arrived = Some((at_ms, s.samples));
         s.clock.samples += n;
+        s.clock_at_arrival = s.clock.samples;
         let delivery = s.delivery;
-        s.clock.observe(at_ms, self.epoch_ms, self.rate_hz, delivery);
+        // How late they came: its link's delay, for a radio over the network (a radio's on USB is
+        // the driver's buffering, and late there is lost: counted below; a stream's audio comes
+        // seconds apart by design).
+        let late = s.clock.observe(at_ms, self.epoch_ms, self.rate_hz, delivery).filter(|_| delivery == Delivery::Link);
+        if let Some(ms) = late {
+            s.late_ms = Some(s.late_ms.map_or(ms, |m| m.max(ms)));
+        }
         s.fed = true;
         // (Lost all the same: nobody's report, the clock's finding.)
         let lost = std::mem::take(&mut s.clock.unreported);
         if lost > 0 {
             s.lost.add(LossKind::Unreported, lost);
-            drop(s);
-            self.meter.lock().unwrap().lost.add(LossKind::Unreported, lost);
+        }
+        drop(s);
+        if lost > 0 || late.is_some() {
+            let mut m = self.meter.lock().unwrap();
+            m.lost.add(LossKind::Unreported, lost);
+            if let Some(ms) = late {
+                m.late(ms);
+            }
         }
     }
 
@@ -709,6 +853,39 @@ impl Feeder {
         }
         self.stats.lock().unwrap().clock.samples += most;
         self.engine.push_gap(self.source, most);
+    }
+
+    /// Its radio was opened again (a server reconnected to, a radio reopened after an error or taken
+    /// back after a release): what it missed is filled in before its next samples ([`Feeder::resume`];
+    /// not a stream's, whose server sends it).
+    pub fn reopened(&self) {
+        self.stats.lock().unwrap().reopened = true;
+    }
+
+    /// Before `n` samples handed over at `at_ms`, the first since its radio was opened again: silence
+    /// for what it missed, the wall clock since the last samples less what was filled in since
+    /// ([`Feeder::idle`]), so its samples go on at the time they were made. Not counted as lost, as a
+    /// quiet spell isn't: a network radio's reconnect, before it was quiet for [`Delivery::quiet_ms`],
+    /// had none filled in, and its clock was left that far behind the air. (Not before its first
+    /// samples: a radio opening isn't a gap, and its clock is anchored to them.)
+    fn resume(&self, n: u64, at_ms: f64) {
+        let fill = {
+            let mut s = self.stats.lock().unwrap();
+            // (Taken whether or not samples came before it: one said as a radio that failed to open
+            // opens is not a gap before its second block.)
+            if !std::mem::take(&mut s.reopened) || !s.clock.live {
+                return;
+            }
+            let Some((last_ms, _)) = s.arrived else { return };
+            let missed = ((at_ms - last_ms).max(0.0) / 1000.0 * self.rate_hz) as u64;
+            let filled = s.clock.samples - s.clock_at_arrival;
+            let fill = missed.saturating_sub(n).saturating_sub(filled).min((MAX_GAP_S * self.rate_hz) as u64);
+            s.clock.samples += fill;
+            fill
+        };
+        if fill > 0 {
+            self.engine.push_gap(self.source, fill);
+        }
     }
 
     /// `dropped` samples lost: counted, and fed as silence.
@@ -824,7 +1001,6 @@ pub struct Session {
     /// The wall clock's correction last applied, ms ([`Session::correct_wall_clock`]).
     wall_correction_ms: f64,
     last_plugin_status_ms: f64,
-    plugin_good: Vec<u64>,
     last_plugin_totals_ms: f64,
     /// The codes conventional frequencies carried ([`crate::heard`]).
     heard: HeardCodes,
@@ -835,6 +1011,12 @@ pub struct Session {
     saving: crate::saving::Clock,
     /// Each system's control messages counted at (its time, its air time, the count), for the decode rate.
     rate_at: Vec<(f64, f64, u64)>,
+    /// Each site's control channel decode rate as last judged ([`decode_rate`]): what the status
+    /// summary and plugins are told (none: not judged yet).
+    decode_rates: Vec<Option<f64>>,
+    /// Each site's control channel's clock, and when (the caller's clock, ms) it was last seen to
+    /// move ([`Session::forget_stopped`]).
+    clock_at: Vec<(f64, f64)>,
     next_status_s: f64,
     /// The call sign each frequency of each system (by number) was last heard to say.
     call_signs: std::collections::BTreeMap<(u16, u64), String>,
@@ -850,7 +1032,13 @@ impl Session {
     /// `bandplan`: the band plan saved for a site, by its key
     /// ([`Session::bandplans`], [`bandplan_key`]).
     /// `names`: each system's talkgroups and radio names ([`crate::config::NameLists`]).
-    pub fn new(mut cfg: Config, names: &crate::config::NameLists, epoch_ms: f64, bandplan: &dyn Fn(&str) -> Option<String>, local_offset: LocalOffset) -> Result<Session, String> {
+    pub fn new(cfg: Config, names: &crate::config::NameLists, epoch_ms: f64, bandplan: &dyn Fn(&str) -> Option<String>, local_offset: LocalOffset) -> Result<Session, String> {
+        Session::on(Shared::new(), cfg, names, epoch_ms, bandplan, local_offset)
+    }
+
+    /// A session feeding `shared` (the platform's radio registry and monitor, which outlive it), its
+    /// calls numbered from `shared`'s sequence, where earlier runs' left off ([`Shared::calls`]).
+    pub fn on(shared: Arc<Shared>, mut cfg: Config, names: &crate::config::NameLists, epoch_ms: f64, bandplan: &dyn Fn(&str) -> Option<String>, local_offset: LocalOffset) -> Result<Session, String> {
         // What's set to receive on a source that isn't one is left out, and said; the rest records (#216).
         if let Some(p) = cfg.problem() {
             return Err(p);
@@ -858,7 +1046,7 @@ impl Session {
         let aside = cfg.set_aside_unreceivable();
         // (A config read is numbered; one built in code may not be.)
         cfg.assign_system_ids();
-        let engine = Engine::new(cfg.engine_config(epoch_ms, names))?;
+        let engine = Engine::new(EngineConfig { call_ids: shared.calls.clone(), ..cfg.engine_config(epoch_ms, names) })?;
         let systems = engine.systems();
         let mut sites = Vec::new();
         for (i, (system, s)) in trunk_core::trunk::sites(&systems).enumerate() {
@@ -872,10 +1060,15 @@ impl Session {
         let stats = cfg
             .sources
             .iter()
-            .map(|s| Arc::new(Mutex::new(SourceStats { delivery: Delivery::of(s), clock: ClockFit { live: !matches!(s.kind, SourceKind::File { realtime: false, .. }), ..Default::default() }, ..Default::default() })))
+            .map(|s| {
+                let delivery = Delivery::of(s);
+                // (A radio over the network: its samples that never come are looked for, as its clock doesn't.)
+                let shortfall = (delivery == Delivery::Link).then(Shortfall::default);
+                Arc::new(Mutex::new(SourceStats { delivery, clock: ClockFit { live: !matches!(s.kind, SourceKind::File { realtime: false, .. }), shortfall, ..Default::default() }, ..Default::default() }))
+            })
             .collect();
         let recordings = cfg.recordings();
-        let meas = Stats::new(&cfg, Shared::new(), local_offset);
+        let meas = Stats::new(&cfg, shared, local_offset);
         {
             let mut book = meas.shared().names.lock().unwrap();
             book.set_systems(&systems);
@@ -912,13 +1105,14 @@ impl Session {
             epoch_ms,
             wall_correction_ms: 0.0,
             last_plugin_status_ms: 0.0,
-            plugin_good: Vec::new(),
             last_plugin_totals_ms: 0.0,
             heard: HeardCodes::default(),
             tune: Default::default(),
             tune_saved: String::new(),
             saving: Default::default(),
             rate_at: Vec::new(),
+            decode_rates: Vec::new(),
+            clock_at: Vec::new(),
             next_status_s: STATUS_EVERY_S,
             call_signs: Default::default(),
             share: Default::default(),
@@ -938,14 +1132,9 @@ impl Session {
         &self.cfg
     }
 
-    /// Use `shared` (the platform's, outliving sessions) for the radio
-    /// registry and the event monitor, instead of this session's own.
-    pub fn attach(&mut self, shared: Arc<Shared>) {
-        self.meas = Stats::new(&self.cfg, shared, self.local_offset);
-        self.key_sources();
-        let mut book = self.meas.shared().names.lock().unwrap();
-        book.set_systems(&self.engine.systems());
-        book.set_rows(&self.cfg);
+    /// The sequence its calls are numbered from: its engine's, the [`Shared::calls`] it's on.
+    pub fn call_ids(&self) -> trunk_core::trunk::calls::CallIds {
+        self.engine.call_ids()
     }
 
     /// What was left out of this run (set to receive on a source that isn't one), as said while it
@@ -1039,24 +1228,14 @@ impl Session {
     }
 
 
-    /// Raw u8 IQ from `source`; `dropped`: samples the driver knows it lost
-    /// before these (fed as silence, so time keeps up); `at_ms`: when the
-    /// driver handed them over, on `poll`'s clock.
-    pub fn push(&mut self, source: usize, bytes: &[u8], dropped: u64, at_ms: f64) {
-        let f = self.feed_of(source);
-        f.gap(dropped);
-        f.engine.push_u8(source, bytes);
-        f.meter.lock().unwrap().u8(bytes);
-        f.fed(bytes.len() as u64 / 2, at_ms);
+    /// A radio's samples from `source`, in any format; as [`Feeder::push_iq`].
+    pub fn push_iq<'a>(&mut self, source: usize, s: impl Into<IqSlice<'a>>, dropped: u64, at_ms: f64) {
+        self.feed_of(source).push_iq(s, dropped, at_ms);
     }
 
-    /// Float IQ from `source` (USRP, Airspy, float captures); as [`push`](Self::push).
-    pub fn push_iq(&mut self, source: usize, iq: &[Complex32], dropped: u64, at_ms: f64) {
-        let f = self.feed_of(source);
-        f.gap(dropped);
-        f.engine.push_iq(source, iq);
-        f.meter.lock().unwrap().iq(iq);
-        f.fed(iq.len() as u64, at_ms);
+    /// A capture's bytes from `source` in its `format`; as [`Feeder::push_bytes`].
+    pub fn push_bytes(&mut self, source: usize, format: SampleFormat, bytes: &[u8], dropped: u64, at_ms: f64) {
+        self.feed_of(source).push_bytes(format, bytes, dropped, at_ms);
     }
 
     fn feed_of(&self, source: usize) -> Feeder {
@@ -1073,7 +1252,7 @@ impl Session {
     }
 
     /// Source `source` fed from a thread of its own: push its samples there
-    /// ([`Feeder::push`]), each source's decoding on its own core. The
+    /// ([`Feeder::push_iq`]), each source's decoding on its own core. The
     /// session no longer fills in its quiet spells ([`Feeder::idle`] does).
     pub fn feeder(&mut self, source: usize) -> Feeder {
         self.stats[source].lock().unwrap().threaded = true;
@@ -1117,8 +1296,9 @@ impl Session {
                     continue;
                 }
                 let lost = s.lost;
+                let late = s.late_ms.take();
                 let Some(m) = s.minute.replace(Minute { at_ms: now_ms, lost, reading: Reading::default() }) else { continue };
-                minute_summary(&self.cfg.sources[i].title(i), rate, lost.since(m.lost), m.reading.decoding_pct(), m.reading.queue_pct(s.room), m.reading.peak.waited_ms)
+                minute_summary(&self.cfg.sources[i].title(i), rate, lost.since(m.lost), m.reading.decoding_pct(), m.reading.queue_pct(s.room), m.reading.peak.waited_ms, late)
             };
             if let Some((level, text)) = said {
                 self.records.push(Record::text(level, None, text));
@@ -1295,9 +1475,9 @@ impl Session {
                 out.push(Output::Message(ToClient::Heard { heard: self.heard.json() }));
             }
             if self.plugin_topics.status && now_ms - self.last_plugin_status_ms >= 5000.0 {
-                let dt = if self.last_plugin_status_ms == 0.0 { 0.0 } else { (now_ms - self.last_plugin_status_ms) / 1000.0 };
                 self.last_plugin_status_ms = now_ms;
-                out.push(Output::Plugin(HostMessage::Status(self.plugin_status(dt))));
+                self.forget_stopped(now_ms);
+                out.push(Output::Plugin(HostMessage::Status(self.plugin_status())));
             }
             if self.plugin_topics.totals && now_ms - self.last_plugin_totals_ms >= TOTALS_EVERY_MS {
                 self.last_plugin_totals_ms = now_ms;
@@ -1308,12 +1488,13 @@ impl Session {
         }
     }
 
-    /// End of recording: release held frames, end every call.
+    /// End of recording: release held frames, end every call; its problems end.
     pub fn finish(&mut self, out: &mut Vec<Output>) {
         self.engine.finish();
         for ev in self.engine.drain_events() {
             self.handle(ev, out);
         }
+        self.meas.stop(&self.engine, out);
         self.flush(out);
     }
 
@@ -1560,6 +1741,14 @@ impl Session {
         site.and_then(|s| self.sites.get(s as usize)).map_or(String::new(), |s| s.1.clone())
     }
 
+    /// Site `site`'s id when its system has several sites: the registry keeps where a talkgroup
+    /// and a radio were heard only then (a system of one site keeps nothing more), and only while
+    /// the storage settings keep it ([`crate::config::StorageSettings::keeps_sites`]).
+    fn sited(&self, site: Option<u16>) -> Option<trunk_core::trunk::SiteId> {
+        let s = self.sites.get(site? as usize)?;
+        (self.cfg.storage.keeps_sites() && s.2 .0 != 0 && self.sites.iter().filter(|x| x.0 == s.0).nth(1).is_some()).then_some(s.2)
+    }
+
     /// Site `site`'s id, as plugins know it (0: none).
     fn site_id(&self, site: Option<u16>) -> u32 {
         site.and_then(|s| self.sites.get(s as usize)).map_or(0, |s| s.2 .0)
@@ -1625,6 +1814,12 @@ impl Session {
         true
     }
 
+    /// Why the engine stopped following its sources, if it did ([`Engine::broken`]): recording
+    /// must start afresh.
+    pub fn broken(&self) -> Option<String> {
+        self.engine.broken()
+    }
+
     /// The radio systems' own clocks (P25's SYNC_BCST, on Phase 2 systems)
     /// against the clock calls are stamped by: each site's latest. None from
     /// a capture: it carries its own day's.
@@ -1660,8 +1855,10 @@ impl Session {
         let st = self.engine.status();
         let warn = self.cfg.log.control_warn_rate_per_s;
         self.rate_at.resize(self.sites.len(), (f64::NAN, 0.0, 0));
+        self.decode_rates.resize(self.sites.len(), None);
         for y in &st.sites {
             let Some((per_s, count)) = decode_rate(&mut self.rate_at[y.site as usize], y) else { continue };
+            self.decode_rates[y.site as usize] = Some(per_s);
             let level = if per_s < warn { Level::Error } else if warn == -1.0 { Level::Info } else { continue };
             let body = Body::DecodeRate { freq_hz: y.control_channel_hz.map(|f| f as f64), per_s, count };
             self.records.push(Record { level, system: Some(self.log_system(y.system, Some(y.site))), call: None, body });
@@ -1681,7 +1878,7 @@ impl Session {
         self.records.push(Record::text(Level::Info, None, "Control Channel Decode Rates:"));
         for y in &st.sites {
             let freq = y.control_channel_hz.map_or("-".to_string(), |f| self.cfg.log.format().freq(f as f64));
-            let rate = if y.air_s > 0.0 { y.good as f64 / y.air_s } else { 0.0 };
+            let rate = self.decode_rate_of(y.site);
             self.records.push(Record::text(Level::Info, Some(self.log_system(y.system, Some(y.site))), format!("{freq}\t{rate:.1} msg/sec")));
         }
     }
@@ -1725,22 +1922,44 @@ impl Session {
         }
     }
 
-    /// `dt`: seconds since the last one (0: the first).
-    fn plugin_status(&mut self, dt: f64) -> trunk_recorder_plugin::Status {
+    fn plugin_status(&self) -> trunk_recorder_plugin::Status {
         let st = self.engine.status();
-        self.plugin_good.resize(self.sites.len(), 0);
         let systems = st
             .sites
             .iter()
-            .map(|y| {
-                let i = y.site as usize;
-                let rate = if dt > 0.0 { y.good.saturating_sub(self.plugin_good[i]) as f64 / dt } else { 0.0 };
-                self.plugin_good[i] = y.good;
-                PluginSystemStatus { scope: Self::site_scope(y), decode_rate: (rate * 10.0).round() / 10.0, active_calls: y.active_calls as u32, recording: y.recording as u32 }
-            })
+            .map(|y| PluginSystemStatus { scope: Self::site_scope(y), decode_rate: (self.decode_rate_of(y.site) * 10.0).round() / 10.0, active_calls: y.active_calls as u32, recording: y.recording as u32 })
             .collect();
         // (Its problems are the app's to add: it has the computer's beside the recording's.)
         trunk_recorder_plugin::Status { time: self.wall(st.now_s), systems, problems: Vec::new() }
+    }
+
+    /// A site whose control channel's clock has stood still [`CLOCK_STOPPED_MS`] by the caller's
+    /// (its radio is unplugged or hung: no samples, so nothing judges it) is decoding nothing: its
+    /// last judged rate is forgotten, and it is judged afresh once samples come again. (A quiet
+    /// site's clock runs on: its rate stands till it's next on the air.)
+    fn forget_stopped(&mut self, now_ms: f64) {
+        let st = self.engine.status();
+        self.clock_at.resize(self.sites.len(), (f64::NAN, now_ms));
+        for y in &st.sites {
+            let i = y.site as usize;
+            let (seen_s, moved_ms) = self.clock_at[i];
+            if y.now_s != seen_s {
+                self.clock_at[i] = (y.now_s, now_ms);
+            } else if now_ms - moved_ms >= CLOCK_STOPPED_MS {
+                if let Some(r) = self.decode_rates.get_mut(i) {
+                    *r = None;
+                }
+                if let Some(at) = self.rate_at.get_mut(i) {
+                    at.0 = f64::NAN;
+                }
+            }
+        }
+    }
+
+    /// Site `site`'s control channel decode rate as last judged, messages a second on the air (0: not
+    /// yet, or its radio has stopped sending: [`Session::forget_stopped`]).
+    fn decode_rate_of(&self, site: u16) -> f64 {
+        self.decode_rates.get(site as usize).copied().flatten().unwrap_or(0.0)
     }
 
     /// Which site `y` is, as plugins are told ([`trunk_recorder_plugin::SiteScope`]).
@@ -1836,7 +2055,7 @@ impl Session {
             time: self.wall(time_s),
             what,
         };
-        self.meas.unit(&e, out);
+        self.meas.unit(&e, self.sited(site), out);
         if let UnitWhat::Alias { text } = &e.what {
             out.push(Output::Message(ToClient::UnitAlias { system: e.short_name.clone(), unit, alias: text.clone() }));
         }
@@ -1859,7 +2078,11 @@ impl Session {
         }
         if let Some(sys) = self.event_system(&ev) {
             let name = self.system_name(sys).to_string();
-            self.meas.observe(&ev, self.system_id(sys), &name, &self.engine, out);
+            let site = match &ev {
+                Event::CopyEnd(c) => self.sited(c.site),
+                _ => None,
+            };
+            self.meas.observe(&ev, self.system_id(sys), &name, site, &self.engine, out);
         }
         match ev {
             Event::Message { site, msg: m } => {
@@ -1891,6 +2114,12 @@ impl Session {
                 };
                 self.records.push(Record::text(level, Some(self.log_system(system, site)), text.clone()));
                 self.log.push(LogLine { time_s: self.engine.status().now_s, kind: kind.into(), text, site: self.site_name(site), system: Some(name), ..Default::default() })
+            }
+            Event::Reset(r) => {
+                let name = r.system.map(|s| self.system_name(s).to_string());
+                let place = r.system.map(|s| self.log_system(s, r.site));
+                self.records.push(Record::text(Level::Warning, place, r.text.clone()));
+                self.log.push(LogLine { time_s: self.engine.status().now_s, kind: "error".into(), text: r.text, site: self.site_name(r.site), system: name, ..Default::default() })
             }
             Event::Audio(audio) => {
                 if !self.want_audio {
@@ -1999,17 +2228,7 @@ impl Session {
                 self.share.copy(&short, &c);
                 let r = match c.reason {
                     _ if c.recording => {
-                        use trunk_core::trunk::Voice;
-                        let kind = match c.voice {
-                            Voice::Fm | Voice::Am => "Analog",
-                            Voice::Nxdn(trunk_core::nxdn::Rate::N48) => "NXDN48",
-                            Voice::Nxdn(_) => "NXDN96",
-                            Voice::Dmr { .. } => "DMR",
-                            Voice::P25Tdma { .. } => "P25 Phase 2",
-                            Voice::P25 => "P25",
-                            Voice::ProVoice => "ProVoice",
-                            Voice::Tetra { .. } => "TETRA",
-                        };
+                        let kind = c.voice.mode().label();
                         let slot = c.voice.slot_shown();
                         self.call_record(Level::Info, &c, Body::Recording { kind, slot })
                     }
@@ -2079,13 +2298,14 @@ impl Session {
         self.lost(l, out);
     }
 
-    /// A call's audio is on disk (`bytes`, as a WAV): what a saved call counts, now it is one.
-    pub fn saved(&mut self, call: &Call, bytes: u64) {
+    /// A call's audio is on disk (`bytes`, as a WAV), filed at `path` with its record's `call_num`
+    /// `call_num`: what a saved call counts, now it is one.
+    pub fn saved(&mut self, call: &Call, call_num: u64, path: &str, bytes: u64) {
         if let Some(code) = heard_code(call) {
             self.heard.note(call.freq_hz, &code, true, self.wall_of(call.start_s, call.start_s) * 1000.0);
         }
         let name = self.system_name(call.system).to_string();
-        self.meas.call_saved(&name, bytes);
+        self.meas.call_saved(&name, self.system_id(call.system), call_num, path, bytes);
     }
 
     /// The record a call never recorded has, as far as it goes: what it is, where and when, and no
@@ -2113,6 +2333,7 @@ impl Session {
             first_s: None,
             call_num: None,
             first_talker: None,
+            seams: &[],
         };
         let mut r = trunk_core::trunk::record::call_record(c, &info).0;
         (r.source_num, r.recorder_num) = (-1, -1);
@@ -2123,7 +2344,7 @@ impl Session {
     fn event_system(&self, ev: &Event) -> Option<u16> {
         match ev {
             Event::Message { site, .. } => Some(self.system_of(*site)),
-            Event::CallStart(c) | Event::CallEnd(c) => Some(c.system),
+            Event::CallStart(c) | Event::CallEnd(c) | Event::CopyEnd(c) => Some(c.system),
             Event::NotSaved(u) => Some(u.call.system),
             Event::Concluded(k) => Some(k.call.system),
             Event::Duplicate { call, .. } => Some(call.system),
@@ -2175,7 +2396,7 @@ impl Session {
         // Each running site, as its control channel describes it.
         let site_json = |y: &trunk_core::trunk::SiteStatus| {
             json!({
-                "index": y.site, "name": y.site_name, "nowS": y.now_s, "controlChannelHz": y.control_channel_hz, "source": y.source,
+                "index": y.site, "siteId": y.site_id.0, "key": y.key, "name": y.site_name, "nowS": y.now_s, "controlChannelHz": y.control_channel_hz, "source": y.source,
                 "identity": identity_json(&y.identity),
                 "good": y.good, "bad": y.bad, "modulation": if y.modulation.is_empty() { None } else { Some(y.modulation) },
                 "activeCalls": y.active_calls, "recording": y.recording, "callsConcluded": y.calls_concluded,
@@ -2192,7 +2413,7 @@ impl Session {
             .iter()
             .map(|v| {
                 json!({
-                    "index": v.system, "shortName": v.short_name, "share": self.share.status_json(&v.short_name), "enabled": self.engine.system_enabled(v.system),
+                    "index": v.system, "id": self.system_id(v.system).0, "key": metrics::system_key(&v.short_name), "shortName": v.short_name, "share": self.share.status_json(&v.short_name), "enabled": self.engine.system_enabled(v.system),
                     "activeCalls": v.active_calls, "recording": v.recording, "conventionalOpen": v.conventional_open, "callsConcluded": v.calls_concluded,
                     "sites": st.sites.iter().filter(|y| y.system == v.system).map(site_json).collect::<Vec<_>>(),
                 })
@@ -2531,6 +2752,72 @@ mod clock_tests {
 }
 
 #[cfg(test)]
+mod shortfall_tests {
+    use super::*;
+
+    /// A radio over the network at 2.4 MS/s for `secs`: its blocks of 131,072 made by a crystal
+    /// `ppm` off, `missing` of them (a share) never coming, the rest 20 ms (+ up to 15 ms) after they
+    /// were made, and `delay_s` more from `delay_at` s on. Its clock fit's samples found missing, s
+    /// of them, and its crystal as it says it.
+    fn run(secs: f64, ppm: f64, missing: f64, delay_at: f64, delay_s: f64) -> (f64, Option<f64>) {
+        let rate = 2_400_000.0;
+        let mut c = ClockFit { live: true, shortfall: Some(Shortfall::default()), ..Default::default() };
+        let (block, mut made, mut lost, mut x) = (131_072u64, 0u64, 0.0, 12345u64);
+        loop {
+            made += block;
+            let t = made as f64 / (rate * (1.0 + ppm * 1e-6));
+            if t > secs {
+                break;
+            }
+            // Every so many blocks one never comes.
+            lost += missing;
+            if lost >= 1.0 {
+                lost -= 1.0;
+                continue;
+            }
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            c.samples += block;
+            let at = t + 0.02 + (x % 15_000) as f64 / 1e6 + if t >= delay_at { delay_s } else { 0.0 };
+            c.observe(at * 1000.0, 0.0, rate, Delivery::Link);
+        }
+        (c.unreported as f64 / rate, c.ppm())
+    }
+
+    /// The field report: a SpyServer's samples 3 % short, steadily, nobody saying so. Its clock took
+    /// it for a crystal 30,000 ppm slow and counted nothing. Now it's counted, less what a crystal
+    /// could be (0.1 %), from the second span on; and its crystal isn't said to be that.
+    #[test]
+    fn a_steady_shortfall_is_counted() {
+        let (missing_s, ppm) = run(600.0, 0.0, 0.03, f64::INFINITY, 0.0);
+        // (Counted as each span closes: not the first span's, which there's nothing before to
+        // compare with, nor that of the span still open.)
+        let per_s = 0.03 - CRYSTAL_PPM * 1e-6;
+        let (least, most) = ((600.0 - 2.0 * SHORTFALL_SPAN_S) * per_s, (600.0 - SHORTFALL_SPAN_S) * per_s);
+        assert!((least * 0.99..=most).contains(&missing_s), "found {missing_s:.2} s missing, not {least:.2} to {most:.2}");
+        assert_eq!(ppm, None, "not a crystal's");
+    }
+
+    /// A crystal tens of ppm off, jitter, and a delay that lasts (300 ms; 2 s, which the clock
+    /// re-anchors to): no samples missing; its crystal said.
+    #[test]
+    fn a_crystal_and_a_delay_are_not_a_shortfall() {
+        for (ppm, delay_s) in [(-80.0, 0.0), (50.0, 0.3), (-80.0, 2.0)] {
+            let (missing_s, said) = run(600.0, ppm, 0.0, 200.0, delay_s);
+            assert_eq!(missing_s, 0.0, "{ppm} ppm, {delay_s} s later");
+            assert!(said.is_some_and(|p| p.abs() < CRYSTAL_PPM), "{ppm} ppm said as {said:?}");
+        }
+    }
+
+    /// A small shortfall, under what a crystal could be, isn't told from one: not counted.
+    #[test]
+    fn a_shortfall_a_crystal_could_be_is_not_counted() {
+        assert_eq!(run(600.0, 0.0, 0.0005, f64::INFINITY, 0.0).0, 0.0);
+    }
+}
+
+#[cfg(test)]
 mod unreported_tests {
     use super::*;
 
@@ -2582,6 +2869,7 @@ mod unreported_tests {
 #[cfg(test)]
 mod loss_tests {
     use super::*;
+    use trunk_core::Complex32;
 
     const RATE: f64 = 10e6;
 
@@ -2593,11 +2881,11 @@ mod loss_tests {
     /// time or its queue's fill): said, as information.
     #[test]
     fn a_quiet_minute_says_nothing_unless_decoding_is_near_its_limit() {
-        assert_eq!(minute_summary("Source 1", RATE, lost(0, 0, 0), Some(34.0), Some(3.0), 12.0), None);
-        let (level, text) = minute_summary("Source 1", RATE, lost(0, 0, 0), Some(92.0), Some(10.0), 40.0).unwrap();
+        assert_eq!(minute_summary("Source 1", RATE, lost(0, 0, 0), Some(34.0), Some(3.0), 12.0, None), None);
+        let (level, text) = minute_summary("Source 1", RATE, lost(0, 0, 0), Some(92.0), Some(10.0), 40.0, None).unwrap();
         assert_eq!(level, Level::Info);
         assert_eq!(text, "Source 1: nothing lost in the last minute, but decoding kept its thread busy 92 % of the time, its queue was up to 10 % full, blocks waited up to 40 ms: close to dropping samples");
-        let (_, text) = minute_summary("Source 1", RATE, lost(0, 0, 0), Some(50.0), Some(60.0), 1400.0).unwrap();
+        let (_, text) = minute_summary("Source 1", RATE, lost(0, 0, 0), Some(50.0), Some(60.0), 1400.0, None).unwrap();
         assert!(text.contains("its queue was up to 60 % full"), "{text}");
     }
 
@@ -2606,11 +2894,11 @@ mod loss_tests {
     /// it: not as proof of where they went.
     #[test]
     fn samples_nobody_reported_point_at_likely_causes() {
-        let (level, text) = minute_summary("Source 1", RATE, lost(0, 0, 20 * 1_500_000), Some(41.0), Some(1.2), 9.0).unwrap();
+        let (level, text) = minute_summary("Source 1", RATE, lost(0, 0, 20 * 1_500_000), Some(41.0), Some(1.2), 9.0, None).unwrap();
         assert_eq!(level, Level::Warning);
         assert_eq!(
             text,
-            "Source 1: 3000 ms of samples lost in the last minute (3000 ms not reported, found against the clock); decoding kept its thread busy 41 % of the time, its queue was up to 1 % full, blocks waited up to 9 ms — nobody reported them; found as its sample clock fell behind the computer's: often the USB bus (a hub, the cable, the port, other devices on it) or the computer too busy to collect them in time; a driver that undercounts its losses looks the same"
+            "Source 1: 3000 ms of samples lost in the last minute (3000 ms not reported, found against the clock); decoding kept its thread busy 41 % of the time, its queue was up to 1 % full, blocks waited up to 9 ms — nobody reported them; found as its sample clock fell behind the computer's: often the USB bus (a hub, the cable, the port, other devices on it) or the computer too busy to collect them in time; for a radio over the network, its server or the link dropping them; a driver that undercounts its losses looks the same"
         );
     }
 
@@ -2618,16 +2906,16 @@ mod loss_tests {
     /// most of it, not all; kinds tied for the biggest share are all named.
     #[test]
     fn mixed_losses_list_every_kind_and_qualify_the_cause() {
-        let (_, text) = minute_summary("S", RATE, lost(10_000, 500_000, 20_000), Some(99.0), Some(100.0), 2600.0).unwrap();
+        let (_, text) = minute_summary("S", RATE, lost(10_000, 500_000, 20_000), Some(99.0), Some(100.0), 2600.0, None).unwrap();
         assert!(text.contains("(1 ms reported by its driver, 50 ms for want of room in the queue to its decoder, 2 ms not reported, found against the clock)"), "{text}");
         assert!(text.ends_with("— most of it: decoding fell behind: a lower sample rate, fewer channels on this radio or a faster computer"), "{text}");
         // Mostly unreported, with the queue's loss beside it: the queue isn't ruled out.
-        let (_, text) = minute_summary("S", RATE, lost(0, 100_000, 3_000_000), Some(70.0), Some(100.0), 2600.0).unwrap();
+        let (_, text) = minute_summary("S", RATE, lost(0, 100_000, 3_000_000), Some(70.0), Some(100.0), 2600.0, None).unwrap();
         assert!(text.contains("(10 ms for want of room in the queue to its decoder, 300 ms not reported, found against the clock)"), "{text}");
         assert!(text.contains("its queue was up to 100 % full"), "{text}");
         assert!(text.contains("— most of it: nobody reported them;"), "{text}");
         // A tie for the biggest share: both causes, neither as "most of it".
-        let (_, text) = minute_summary("S", RATE, lost(500_000, 500_000, 20_000), Some(99.0), Some(100.0), 2600.0).unwrap();
+        let (_, text) = minute_summary("S", RATE, lost(500_000, 500_000, 20_000), Some(99.0), Some(100.0), 2600.0, None).unwrap();
         assert!(text.contains("(50 ms reported by its driver, 50 ms for want of room in the queue to its decoder, 2 ms not reported, found against the clock)"), "{text}");
         assert!(
             text.ends_with("— equal shares: its driver reported them: its buffers overflowed (the thread reading the radio ran late) or USB transfers failed; and decoding fell behind: a lower sample rate, fewer channels on this radio or a faster computer"),
@@ -2635,11 +2923,22 @@ mod loss_tests {
         );
         assert!(!text.contains("most of it"), "{text}");
         // One kind: its cause, unqualified.
-        let (_, text) = minute_summary("S", RATE, lost(650_000, 0, 0), Some(20.0), Some(2.0), 3.0).unwrap();
+        let (_, text) = minute_summary("S", RATE, lost(650_000, 0, 0), Some(20.0), Some(2.0), 3.0, None).unwrap();
         assert!(text.contains("(65 ms reported by its driver)"), "{text}");
         assert!(text.ends_with("— its driver reported them: its buffers overflowed (the thread reading the radio ran late) or USB transfers failed"), "{text}");
         // Not measured (a source the session feeds itself): said so, no queue figures.
-        let (_, text) = minute_summary("S", RATE, lost(0, 0, 10_000), None, None, 0.0).unwrap();
+        // A radio over the network: its samples late, said as information when nothing else is, beside
+        // losses when there are any; under the line (a retransmit), not said.
+        assert_eq!(minute_summary("S", RATE, lost(0, 0, 0), Some(20.0), Some(2.0), 3.0, Some(240.0)), None);
+        assert_eq!(
+            minute_summary("S", RATE, lost(0, 0, 0), Some(20.0), Some(2.0), 3.0, Some(640.4)),
+            Some((Level::Info, "S: nothing lost in the last minute, but its samples came up to 640 ms late, the network or its server holding them up (late, not lost)".into()))
+        );
+        let (_, text) = minute_summary("S", RATE, lost(0, 0, 0), Some(92.0), Some(2.0), 3.0, Some(640.0)).unwrap();
+        assert!(text.ends_with("close to dropping samples; and its samples came up to 640 ms late, the network or its server holding them up (late, not lost)"), "{text}");
+        let (level, text) = minute_summary("S", RATE, lost(650_000, 0, 0), Some(20.0), Some(2.0), 3.0, Some(640.0)).unwrap();
+        assert!(level == Level::Warning && text.contains("blocks waited up to 3 ms; its samples came up to 640 ms late"), "{text}");
+        let (_, text) = minute_summary("S", RATE, lost(0, 0, 10_000), None, None, 0.0, None).unwrap();
         assert!(text.contains("; decoding time not measured — nobody reported them;"), "{text}");
     }
 
@@ -2661,6 +2960,30 @@ mod loss_tests {
         // Its counts start again (another control channel): afresh.
         assert_eq!(decode_rate(&mut at, &y(190.0, 28.0, 10)), None);
         assert_eq!(at, (190.0, 28.0, 10));
+    }
+
+    /// Plugins are told the decode rate as it was last judged over the air, the figure the log
+    /// and the dashboard have: not messages per second of the clock, which a quiet site reads as 0.
+    #[test]
+    fn plugins_get_the_decode_rate_judged_over_the_air() {
+        let cfg: Config = serde_json::from_value(json!({
+            "sources": [{ "type": "rtlsdr", "serial": "", "centerHz": 858000000, "rateHz": 2400000, "gainDb": 25, "agc": false, "ppm": 0 }],
+            "systems": [{ "shortName": "dcfd", "type": "p25", "sites": [{ "name": "north", "controlChannelsHz": [857_987_500.0] }] }]
+        }))
+        .unwrap();
+        let mut s = Session::new(cfg, &Default::default(), EPOCH, &|_| None, |_| 0).unwrap();
+        assert_eq!(s.plugin_status().systems[0].decode_rate, 0.0, "not judged yet");
+        s.decode_rates = vec![Some(22.53)];
+        assert_eq!(s.plugin_status().systems[0].decode_rate, 22.5);
+        // Its radio stops sending (its clock stands still while ours runs): once that's 10 s, the
+        // rate last judged is no longer told, so a plugin sees the control channel lost.
+        s.rate_at = vec![(0.0, 0.0, 0)];
+        s.forget_stopped(1_000.0);
+        s.forget_stopped(9_000.0);
+        assert_eq!(s.plugin_status().systems[0].decode_rate, 22.5, "stopped under 10 s: as judged");
+        s.forget_stopped(11_000.0);
+        assert_eq!(s.plugin_status().systems[0].decode_rate, 0.0);
+        assert!(s.rate_at[0].0.is_nan(), "judged afresh once samples come again");
     }
 
     fn records(out: &[Output], level: Level) -> Vec<String> {
@@ -2744,6 +3067,7 @@ mod loss_tests {
         assert_eq!(s.stats[0].lock().unwrap().delivery, Delivery::Bursty);
         let (worst, filled) = feed_bursty(&mut s, &f, 0.0, 120.0);
         assert_eq!(filled, 0, "no silence for a pause");
+        assert_eq!(s.stats[0].lock().unwrap().late_ms, None, "its audio comes seconds apart by design: no link delay said");
         let worst = worst.expect("its rate measured");
         assert!(worst < crate::problems::RATE_OFF, "off by {:.1} %", worst * 100.0);
         // Down 8 s (its reader gives up after 10): silence for what passed its 5 s.
@@ -2770,6 +3094,251 @@ mod loss_tests {
         }
         let s = f.stats.lock().unwrap();
         assert!(s.clock.samples > s.samples, "filled in");
+    }
+
+    /// An RTL-SDR's blocks, 131,072 samples at 2.4 MS/s, for 60 s, every one 300 ms later than the
+    /// last from 30 s on, and the samples the clock found lost unreported. On USB a lasting delay
+    /// means samples lost; over the network ([`Delivery::Link`]) it is TCP holding them up (a
+    /// retransmit, a queue on the way), not samples lost: SpyServer and SoapyRemote say when their
+    /// server dropped any, and rtl_tcp can't.
+    #[test]
+    fn a_network_radios_delay_is_not_samples_lost() {
+        let delayed = |address: &str| {
+            let cfg: Config = serde_json::from_value(json!({
+                "sources": [{ "type": "rtlsdr", "serial": "", "address": address, "centerHz": 155000000, "rateHz": 2400000, "gainDb": 25, "agc": false, "ppm": 0 }],
+                "conventional": [{ "shortName": "conv", "channels": [{ "freqHz": 155200000, "mode": "fm", "name": "Fire" }] }]
+            }))
+            .unwrap();
+            let mut s = Session::new(cfg, &Default::default(), EPOCH, &|_| None, |_| 0).unwrap();
+            let f = s.feeder(0);
+            let block = vec![Complex32::new(0.0, 0.0); 131_072];
+            let (mut sent, mut t) = (0u64, 0.0);
+            while t < 60_000.0 {
+                sent += block.len() as u64;
+                t = sent as f64 / 2400.0 + 20.0 + if t >= 30_000.0 { 300.0 } else { 0.0 };
+                f.push_iq(&block, 0, EPOCH + t);
+                f.idle(EPOCH + t);
+            }
+            let st = s.stats[0].lock().unwrap();
+            (st.delivery, st.lost.unreported)
+        };
+        let (delivery, lost) = delayed("");
+        assert_eq!(delivery, Delivery::Steady);
+        assert!(lost.abs_diff(720_000) < 72_000, "on USB, 300 ms lost: {lost}");
+        assert_eq!(delayed("pi.local"), (Delivery::Link, 0), "behind rtl_tcp, only late");
+    }
+
+    /// An RTL-SDR behind rtl_tcp, its blocks 20 ms after they were made, its server out for `out_ms`
+    /// from 10 s on and connected to again ([`Feeder::reopened`]); its feeder idle every 50 ms, as the
+    /// runtime's is. Its clock's count less the samples it received: what was filled in.
+    fn reconnected(out_ms: f64) -> u64 {
+        let cfg: Config = serde_json::from_value(json!({
+            "sources": [{ "type": "rtlsdr", "address": "pi.local", "centerHz": 155000000, "rateHz": 2400000, "gainDb": 25, "agc": false, "ppm": 0 }],
+            "conventional": [{ "shortName": "conv", "channels": [{ "freqHz": 155200000, "mode": "fm", "name": "Fire" }] }]
+        }))
+        .unwrap();
+        let mut s = Session::new(cfg, &Default::default(), EPOCH, &|_| None, |_| 0).unwrap();
+        let f = s.feeder(0);
+        // (Said before its first samples, as a radio that failed to open says it: nothing to fill.)
+        f.reopened();
+        let block = vec![Complex32::new(0.0, 0.0); 131_072];
+        // Samples made since the start, and when the next block's last is made, ms.
+        let (mut made, mut t, mut back) = (0u64, 0.0, false);
+        while t < 20_000.0 {
+            made += block.len() as u64;
+            let next = made as f64 / 2400.0;
+            // The idle ticks up to its arrival.
+            while t + 50.0 < next + 20.0 {
+                t += 50.0;
+                f.idle(EPOCH + t);
+            }
+            t = next + 20.0;
+            if (10_000.0..10_000.0 + out_ms).contains(&next) {
+                continue;
+            }
+            if next >= 10_000.0 && !std::mem::replace(&mut back, true) {
+                f.reopened();
+            }
+            f.push_iq(&block, 0, EPOCH + t);
+        }
+        let st = s.stats[0].lock().unwrap();
+        assert_eq!(st.lost.total(), 0, "silence filled in, not samples lost");
+        st.clock.samples - st.samples
+    }
+
+    /// What a network radio missed while its server was connected to again is filled in when its
+    /// samples come again, so they go on at the time they were made: a reconnect shorter than its 5 s
+    /// quiet spell had none (its clock left that far behind until it re-anchored), a longer one only
+    /// what passed 5 s. A radio opened the first time fills in nothing.
+    #[test]
+    fn a_network_radios_reconnect_is_filled_in() {
+        for out_ms in [3400.0, 7000.0] {
+            let filled = reconnected(out_ms);
+            let want = (out_ms * 2400.0) as u64;
+            assert!(filled.abs_diff(want) <= 131_072, "out {out_ms} ms: filled {filled}, want about {want}");
+        }
+        assert_eq!(reconnected(0.0), 0, "never out: nothing filled in");
+    }
+
+    /// Said opened again before its first samples (a server not up yet, connected to on the next
+    /// try), then on the air, its blocks up to 15 ms late: no gap, so nothing filled in between them.
+    #[test]
+    fn a_reopen_before_its_first_samples_fills_nothing() {
+        let cfg: Config = serde_json::from_value(json!({
+            "sources": [{ "type": "rtlsdr", "address": "pi.local", "centerHz": 155000000, "rateHz": 2400000, "gainDb": 25, "agc": false, "ppm": 0 }],
+            "conventional": [{ "shortName": "conv", "channels": [{ "freqHz": 155200000, "mode": "fm", "name": "Fire" }] }]
+        }))
+        .unwrap();
+        let mut s = Session::new(cfg, &Default::default(), EPOCH, &|_| None, |_| 0).unwrap();
+        let f = s.feeder(0);
+        f.reopened();
+        let block = vec![Complex32::new(0.0, 0.0); 131_072];
+        for k in 1..=100u64 {
+            // (The second 15 ms late: what a reopen left said would fill in.)
+            let jitter = [9.0, 0.0, 15.0, 3.0][k as usize % 4];
+            f.push_iq(&block, 0, EPOCH + (k * 131_072) as f64 / 2400.0 + 20.0 + jitter);
+        }
+        let st = s.stats[0].lock().unwrap();
+        assert_eq!(st.clock.samples - st.samples, 0);
+    }
+
+    /// A stream connected to again: its server sends what it kept of the last seconds, which is what
+    /// it missed, so nothing is filled in before it (only a quiet spell past its 5 s is).
+    #[test]
+    fn a_streams_reconnect_fills_nothing() {
+        let cfg: Config = serde_json::from_value(json!({
+            "sources": [{ "type": "stream", "url": "https://feeds.example.com/123" }],
+            "conventional": [{ "shortName": "feed", "channels": [{ "talkgroup": 1, "name": "Dispatch" }] }]
+        }))
+        .unwrap();
+        let mut s = Session::new(cfg, &Default::default(), EPOCH, &|_| None, |_| 0).unwrap();
+        let f = s.feeder(0);
+        let chunk = vec![0.0f32; 4000];
+        f.push_audio(&chunk, 1, 0, EPOCH + 500.0);
+        f.reopened();
+        // 4 s on (under its 5 s quiet), the server's last seconds at once.
+        f.push_audio(&chunk, 1, 0, EPOCH + 4500.0);
+        let st = s.stats[0].lock().unwrap();
+        assert_eq!(st.clock.samples - st.samples, 0);
+    }
+
+    /// How late a network radio's samples came, a second at a time (`<source>/lateMs`): an RTL-SDR's
+    /// blocks 20 ms after they were made, held up 300 ms by TCP at 20 s (the blocks made meanwhile
+    /// come at once, as a retransmit lets them through), its meter reported each second. The
+    /// seconds' figures, from 10 s on. A radio on USB says nothing of it.
+    fn late_by_second(address: &str) -> Vec<Option<f64>> {
+        struct G(Option<f64>);
+        impl trunk_core::metrics::Sink for G {
+            fn counter(&mut self, _: &str, _: u64) {}
+            fn gauge(&mut self, n: &str, v: f64) {
+                if n == "lateMs" {
+                    self.0 = Some(v);
+                }
+            }
+        }
+        let cfg: Config = serde_json::from_value(json!({
+            "sources": [{ "type": "rtlsdr", "serial": "", "address": address, "centerHz": 155000000, "rateHz": 2400000, "gainDb": 25, "agc": false, "ppm": 0 }],
+            "conventional": [{ "shortName": "conv", "channels": [{ "freqHz": 155200000, "mode": "fm", "name": "Fire" }] }]
+        }))
+        .unwrap();
+        let mut s = Session::new(cfg, &Default::default(), EPOCH, &|_| None, |_| 0).unwrap();
+        let f = s.feeder(0);
+        let block = vec![Complex32::new(0.0, 0.0); 131_072];
+        let (mut made, mut second, mut out) = (0u64, 0u64, Vec::new());
+        while second < 25 {
+            made += block.len() as u64;
+            let at = made as f64 / 2400.0;
+            let arrives = if (20_000.0..20_300.0).contains(&at) { 20_300.0 } else { at } + 20.0;
+            f.push_iq(&block, 0, EPOCH + arrives);
+            if at >= (second + 1) as f64 * 1000.0 {
+                second += 1;
+                let mut g = G(None);
+                f.meter.lock().unwrap().report(&mut g, false);
+                if second > 10 {
+                    out.push(g.0);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_network_radios_late_samples_are_measured() {
+        let late = late_by_second("pi.local");
+        assert_eq!(late.len(), 15);
+        // The seconds the link held them up (the meter's reports fall among them): the first of
+        // them 300 ms late, less the part of a block (55 ms) made after it began; the rest less.
+        let (first, rest) = (late[9].expect("measured"), late[10].expect("measured"));
+        assert!((240.0..=300.0).contains(&first) && rest > 100.0 && rest < first, "{late:?}");
+        // The others: on time, give or take the clock following them.
+        assert!(late.iter().enumerate().filter(|&(i, _)| i != 9 && i != 10).all(|(_, l)| l.is_some_and(|l| l < 15.0)), "{late:?}");
+        assert!(late_by_second("").iter().all(Option::is_none), "a radio on USB: not said");
+    }
+
+    /// A SpyServer's samples 3 % short for 4 minutes, nobody saying so: counted as unreported in its
+    /// status, and no crystal error said for it (its clock's rate isn't its crystal's). Only a radio over
+    /// the network is looked at so: a radio on USB counts its shortfall as its clock steps, and a
+    /// stream's audio has no crystal.
+    #[test]
+    fn a_network_radios_shortfall_is_counted_not_called_its_crystal() {
+        let session = |source: Value| {
+            // (A stream's channel is its audio, not a frequency.)
+            let channel = if source["type"] == "stream" { json!({ "talkgroup": 1, "name": "Dispatch" }) } else { json!({ "freqHz": 155200000, "mode": "fm", "name": "Fire" }) };
+            let cfg: Config = serde_json::from_value(json!({
+                "sources": [source],
+                "conventional": [{ "shortName": "conv", "channels": [channel] }]
+            }))
+            .unwrap();
+            Session::new(cfg, &Default::default(), EPOCH, &|_| None, |_| 0).unwrap()
+        };
+        let looked_at = |s: &Session| s.stats[0].lock().unwrap().clock.shortfall.is_some();
+        assert!(!looked_at(&session(json!({ "type": "rtlsdr", "serial": "", "centerHz": 155000000, "rateHz": 2400000 }))), "on USB");
+        assert!(!looked_at(&session(json!({ "type": "stream", "url": "https://feeds.example.com/123" }))), "a stream");
+        let mut s = session(json!({ "type": "spyserver", "address": "pi.local", "centerHz": 155000000, "rateHz": 2500000 }));
+        assert!(looked_at(&s));
+        let f = s.feeder(0);
+        let block = vec![Complex32::new(0.0, 0.0); 125_000];
+        // 20 blocks a second, every 33rd never coming.
+        for k in 1..=(240 * 20) {
+            if k % 33 != 0 {
+                f.push_iq(&block, 0, EPOCH + k as f64 * 50.0 + 20.0);
+            }
+        }
+        s.poll(EPOCH + 240_100.0, &mut Vec::new());
+        let src = status(&s);
+        let lost_s = src["lost"]["unreported"].as_f64().unwrap() / 2_500_000.0;
+        assert!(lost_s > 4.0, "{src}");
+        assert_eq!(src["clockPpm"], Value::Null, "{src}");
+    }
+
+    /// A network radio held up 600 ms by TCP at 30 s: its minute's summary says how late, as
+    /// information (nothing was lost), and the next minute, on time, says nothing.
+    #[test]
+    fn a_network_radios_large_delay_is_logged() {
+        let cfg: Config = serde_json::from_value(json!({
+            "sources": [{ "type": "rtlsdr", "address": "pi.local", "centerHz": 155000000, "rateHz": 2400000, "gainDb": 25, "agc": false, "ppm": 0 }],
+            "conventional": [{ "shortName": "conv", "channels": [{ "freqHz": 155200000, "mode": "fm", "name": "Fire" }] }]
+        }))
+        .unwrap();
+        let mut s = Session::new(cfg, &Default::default(), EPOCH, &|_| None, |_| 0).unwrap();
+        let f = s.feeder(0);
+        s.poll(EPOCH, &mut Vec::new());
+        let block = vec![Complex32::new(0.0, 0.0); 131_072];
+        let (mut made, mut said) = (0u64, Vec::new());
+        for minute in 1..=2 {
+            while (made as f64 / 2400.0) < minute as f64 * 60_000.0 + 500.0 {
+                made += block.len() as u64;
+                let at = made as f64 / 2400.0;
+                f.push_iq(&block, 0, EPOCH + if (30_000.0..30_600.0).contains(&at) { 30_600.0 } else { at } + 20.0);
+            }
+            let mut out = Vec::new();
+            s.poll(EPOCH + minute as f64 * 60_000.0 + 1000.0, &mut out);
+            said.push(records(&out, Level::Info).into_iter().find(|t| t.contains("last minute")));
+        }
+        let first = said[0].as_deref().expect("the minute's summary");
+        assert!(first.starts_with("Source 1") && first.contains("nothing lost in the last minute, but its samples came up to 5") && first.contains("ms late, the network or its server holding them up"), "{first}");
+        // (It may say that decoding was near its limit: these tests feed faster than the air.)
+        assert!(said[1].as_deref().is_none_or(|t| !t.contains("late")), "on time: nothing said of it: {said:?}");
     }
 
     /// A live radio fed from its own thread: the queue's share of what's lost kept apart from
@@ -2981,6 +3550,7 @@ mod loss_tests {
 #[cfg(test)]
 mod wall_tests {
     use super::*;
+    use trunk_core::Complex32;
 
     /// What plugins are told of a call up across a wall clock correction:
     /// all its times by the epoch it began under, so a talker who came on
@@ -3117,6 +3687,59 @@ mod tone_tests {
         assert_eq!(feed, Some(json!("Fire Dispatch")));
     }
 
+    /// A conventional system of one channel, for the runs below.
+    fn wood() -> Config {
+        serde_json::from_value(json!({
+            "sources": [{ "type": "rtlsdr", "serial": "", "centerHz": 155000000, "rateHz": 2400000, "gainDb": 25, "agc": false, "ppm": 0 }],
+            "conventional": [{ "shortName": "wood", "channels": [{ "freqHz": 155200000, "mode": "fm", "name": "Fire Dispatch" }] }]
+        }))
+        .unwrap()
+    }
+
+    /// A run started again on what outlives it (the platform's [`Shared`]: the radio registry, the
+    /// monitor, and with them the plugins and the web, which keep a call by its number) numbers its
+    /// calls on from the last run's, never from 1 again (#406). A session of its own (a replay, the
+    /// browser build) numbers from 1.
+    #[test]
+    fn a_restarted_run_numbers_its_calls_on_from_the_last() {
+        let shared = Shared::new();
+        let run = || Session::on(shared.clone(), wood(), &Default::default(), 1.75e12, &|_| None, |_| 0).unwrap();
+        let first = run();
+        let a: Vec<_> = (0..3).map(|_| first.engine.call_ids().next()).collect();
+        drop(first);
+        let b = run().engine.call_ids().next();
+        assert!(a.iter().all(|&a| b > a), "the second run's first call {b} after the first's {a:?}");
+        assert_eq!(Session::new(wood(), &Default::default(), 1.75e12, &|_| None, |_| 0).unwrap().engine.call_ids().next(), 1);
+    }
+
+    /// #406 as reported: a tone heard on a call an earlier run didn't keep stays in the registry
+    /// (it outlives the run); the next run's call isn't that call, so the tone isn't filed with it,
+    /// its ▶ doesn't play it, and its path doesn't go to the store. Only the tone heard on the call
+    /// that was saved is.
+    #[test]
+    fn a_restarted_run_files_no_tone_with_an_earlier_runs_call() {
+        use trunk_core::dsp::inband::{pattern::{Pattern, PatternKind}, Origin};
+        let shared = Shared::new();
+        let run = || Session::on(shared.clone(), wood(), &Default::default(), 1.75e12, &|_| None, |_| 0).unwrap();
+        let tone = |call_id, talkgroup| {
+            let pattern = Pattern { kind: PatternKind::TwoTone, hz: vec![470.5, 1034.7], lengths: vec![1.0, 3.0], digits: String::new(), knox: false, cycles: 0, format: None, start: 0, len: 0, origin: Origin::Audio };
+            Event::TonePattern(trunk_core::trunk::PatternHeard { system: 0, site: None, call_id, talkgroup, alpha_tag: String::new(), src: 0, pattern, signals: vec![], decrypted: false, time_s: 1.0 })
+        };
+        let mut out = Vec::new();
+        let mut first = run();
+        let unkept = first.engine.call_ids().next();
+        first.handle(tone(unkept, 2), &mut out);
+        drop(first);
+        let mut second = run();
+        let kept = second.engine.call_ids().next();
+        second.handle(tone(kept, 1), &mut out);
+        let call = Call { id: kept, talkgroup: 1, freq_hz: 155_200_000, start_s: 99.0, last_update_s: 104.0, ..Default::default() };
+        second.saved(&call, kept as u64, "wood/2026/12/13/1-1765600000_155200000.0.wav", 1000);
+        let changes = shared.radio.lock().unwrap().take_changes();
+        let filed: Vec<_> = changes.iter().flat_map(|(_, c)| c.tone_paths.iter().map(|(_, tg, path)| (*tg, path.as_str()))).collect();
+        assert_eq!(filed, [(1, "wood/2026/12/13/1-1765600000_155200000.0.wav")], "only the tone heard on the saved call (TG 1), not the first run's (TG 2)");
+    }
+
     /// A call lost says so once, with why: recorded and not kept (with what it
     /// had), or never recorded for want of a radio; one passed over on purpose doesn't.
     #[test]
@@ -3199,7 +3822,7 @@ mod tone_tests {
         assert_eq!(keys(&s), (None, None), "not opened: not known");
         s.source_opened(0, opened("00000001"));
         assert_eq!(keys(&s), (Some("src/rtlsdr-00000001".into()), None));
-        s.meas.meter(0).u8(&[255, 0]);
+        s.meas.meter(0).push_iq(IqSlice::U8(&[255, 0]));
         s.source_opened(1, opened("00000001"));
         assert_eq!(keys(&s), (Some("src/4".into()), Some("src/9".into())), "one serial: by their numbers");
         assert_eq!(s.meas.meter(0).samples, 0, "its series start afresh");
@@ -3210,8 +3833,8 @@ mod tone_tests {
     }
 
     /// An RTL-SDR whose samples hardly move (the corpus capture at 25 dB:
-    /// ±3 counts) is a `sourceQuiet` event once, after a minute; turned up,
-    /// `sourceRecovered`. Clipping is still its own. A gain the tuner vouches for is neither.
+    /// ±3 counts) has its `gainLow` problem after a minute, an event once it's news; turned up, it
+    /// goes. Clipping is still its own. A gain the tuner vouches for is neither.
     #[test]
     fn a_source_too_quiet_for_a_minute_is_an_event() {
         let cfg: Config = serde_json::from_value(json!({
@@ -3229,27 +3852,31 @@ mod tone_tests {
             let mut kinds = Vec::new();
             for _ in 0..n {
                 t += 1000.0;
-                s.meas.meter(0).u8(b);
+                s.meas.meter(0).push_iq(IqSlice::U8(b));
                 s.meas.set_now(t / 1000.0);
                 let mut out = Vec::new();
                 let facts = source_facts(&s.cfg, &s.engine, &s.stats, t / 1000.0);
                 s.meas.tick(t, 0.0, &s.engine, &|_, _| (String::new(), String::new()), decode_sites, &|| facts.clone(), &mut out);
-                kinds.extend(out.iter().filter_map(|o| match o { Output::Message(ToClient::MonitorEvent(b)) => Some((b["kind"].as_str().unwrap_or("").to_string(), b.get("peakDb").cloned())), _ => None }));
+                kinds.extend(out.iter().filter_map(|o| match o {
+                    Output::Message(ToClient::MonitorEvent(b)) => Some((format!("{}:{}", b["kind"].as_str().unwrap_or(""), b["problem"]["what"]["kind"].as_str().unwrap_or("")), b["problem"]["what"].get("peakDb").cloned())),
+                    _ => None,
+                }));
             }
             kinds
         };
-        assert_eq!(seconds(&mut s, &iq(3), 70), [("sourceQuiet".to_string(), Some(json!(-31.0)))]);
+        let quiet = |kind: &str| (format!("{kind}:gainLow"), Some(json!(-31.0)));
+        assert_eq!(seconds(&mut s, &iq(3), 75), [quiet("problem")]);
         let recent = s.meas.shared().monitor.lock().unwrap().recent();
-        assert_eq!((&recent[0]["source"], &recent[0]["device"]), (&json!(s.cfg.sources[0].id), &json!({ "kind": "rtlsdr", "serial": "00000201" })), "by its number and its radio");
-        assert_eq!(seconds(&mut s, &iq(20), 60), [("sourceRecovered".to_string(), None)]);
+        assert_eq!((&recent[0]["problem"]["about"], &recent[0]["title"], &recent[0]["device"]), (&json!({ "of": "source", "id": s.cfg.sources[0].id }), &json!("Source 1"), &json!({ "kind": "rtlsdr", "serial": "00000201" })), "by its number, named as it was, and its radio");
+        assert_eq!(seconds(&mut s, &iq(20), 60).into_iter().map(|k| k.0).collect::<Vec<_>>(), ["problemGone:gainLow"], "gone, as it last was");
         let rails: Vec<u8> = (0..4096).map(|i| if i % 2 == 0 { 255 } else { 0 }).collect();
-        assert_eq!(seconds(&mut s, &rails, 3).first().map(|k| k.0.as_str()), Some("sourceClipping"));
+        assert_eq!(seconds(&mut s, &rails, 12).first().map(|k| k.0.as_str()), Some("problem:clipping"));
         // The gain tuner found none better: as quiet again, its gain isn't low (on the dashboard either).
         s.gain_tuned(Some(s.cfg.sources[0].id));
-        assert!(seconds(&mut s, &iq(3), 70).iter().all(|k| k.0 != "sourceQuiet"));
+        assert!(seconds(&mut s, &iq(3), 75).iter().all(|k| !k.0.ends_with("gainLow")));
         assert!(s.meas.problems().is_empty(), "{:?}", s.meas.problems());
         s.gain_tuned(None);
-        assert_eq!(seconds(&mut s, &iq(3), 1), [("sourceQuiet".to_string(), Some(json!(-31.0)))]);
+        assert_eq!(seconds(&mut s, &iq(3), 11), [quiet("problem")]);
     }
 
     /// Live voice's frames are built only while plugins take topic `voice` or
@@ -3307,6 +3934,43 @@ mod tone_tests {
         let (topic, e) = topic.expect("to the topic");
         assert!(plugin.is_none());
         assert_eq!((topic.as_str(), e.short_name.as_str(), e.site.as_str(), e.what.key(), e.unit, e.talkgroup), ("unit", "dcfd", "north", "affiliation", 1234, Some(101)));
+    }
+
+    /// Where a talkgroup and a radio were heard is kept for a system of several sites, by site id;
+    /// a system of one site keeps nothing more than it did.
+    #[test]
+    fn only_a_system_of_several_sites_keeps_where_it_was_heard() {
+        let cfg: Config = serde_json::from_value(json!({
+            "sources": [{ "type": "rtlsdr", "serial": "", "centerHz": 858000000, "rateHz": 2400000, "gainDb": 25, "agc": false, "ppm": 0 }],
+            "systems": [
+                { "shortName": "one", "type": "p25", "sites": [{ "name": "north", "controlChannelsHz": [857_987_500.0] }] },
+                { "shortName": "many", "type": "p25", "sites": [{ "name": "east", "controlChannelsHz": [858_237_500.0] }, { "name": "west", "controlChannelsHz": [858_487_500.0] }] }
+            ]
+        }))
+        .unwrap();
+        let mut s = Session::new(cfg, &Default::default(), 1.75e12, &|_| None, |_| 0).unwrap();
+        assert_eq!((s.sited(Some(0)), s.sited(Some(1)).is_some(), s.sited(Some(2)).is_some(), s.sited(None)), (None, true, true, None));
+        let mut out = Vec::new();
+        for site in 0..3u16 {
+            let system = s.system_of(site);
+            s.handle(Event::Message { site, msg: trunk_core::trunk::Message { kind: trunk_core::trunk::MessageType::Affiliation, source: 1000 + site as i64, talkgroup: 101, ..Default::default() } }, &mut out);
+            let call = trunk_core::trunk::Call { system, site: Some(site), talkgroup: 101, start_s: 0.0, last_update_s: 5.0, ..Default::default() };
+            s.handle(Event::CallStart(call.clone()), &mut out);
+            s.handle(Event::CopyEnd(call), &mut out);
+        }
+        let radio = s.meas.shared().radio.lock().unwrap();
+        let reg = |i: u16| &radio.systems[&s.system_id(i)];
+        let one = reg(0);
+        assert!(one.tgs[&101].sites.is_empty() && one.units[&1000].aff_site.is_none(), "one site: nothing more kept");
+        let many = reg(1);
+        assert_eq!(many.tgs[&101].sites.iter().map(|x| x.site).collect::<Vec<_>>(), [s.site_id(Some(1)), s.site_id(Some(2))].map(trunk_core::trunk::SiteId));
+        assert_eq!(many.units[&1002].aff_site, Some(trunk_core::trunk::SiteId(s.site_id(Some(2)))));
+        drop(radio);
+        // Switched off, or writing as little as can be: nothing kept by site.
+        s.cfg.storage.site_activity = false;
+        assert_eq!(s.sited(Some(1)), None);
+        s.cfg.storage = crate::config::StorageSettings { low_write: true, ..Default::default() };
+        assert_eq!(s.sited(Some(1)), None);
     }
 
     /// What a radio does is one event, whichever part of the engine heard it: a control channel

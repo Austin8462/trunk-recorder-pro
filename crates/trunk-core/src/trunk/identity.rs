@@ -6,7 +6,8 @@
 //! P25 its NAC, WACN, System ID, RFSS and site; SmartNet its System ID and
 //! site; DMR its colour code (Tier III also its network and site); NXDN its
 //! RAN (Type-C also its system and site); EDACS its site; LTR-Net and Passport
-//! their site ([`site_fields`], by kind). The lock compares only the fields the
+//! their site; TETRA its country, network, colour code and location area
+//! ([`site_fields`], by kind). The lock compares only the fields the
 //! protocol states, so a lock field it never sends can't hold a system off
 //! for ever, and a new protocol adds the fields it has instead of more
 //! optional ones.
@@ -28,18 +29,20 @@ pub enum IdField {
     SysId,
     /// P25 RF subsystem.
     Rfss,
-    /// Site (P25; SmartNet when OBT sends it; NXDN Type-C; DMR Tier III).
+    /// Site (P25; SmartNet when OBT sends it; NXDN Type-C; DMR Tier III; TETRA's location area).
     Site,
-    /// DMR colour code.
+    /// Colour code (DMR; TETRA's cell's).
     ColorCode,
-    /// DMR Tier III network (its System Identity Code's).
+    /// TETRA Mobile Country Code: with the network (its MNC), which network it is.
+    Mcc,
+    /// Network: DMR Tier III's (its System Identity Code's); TETRA's Mobile Network Code.
     Network,
     /// NXDN Radio Access Number.
     Ran,
 }
 
 impl IdField {
-    pub const ALL: [IdField; 8] = [IdField::Nac, IdField::Wacn, IdField::SysId, IdField::Rfss, IdField::Site, IdField::ColorCode, IdField::Network, IdField::Ran];
+    pub const ALL: [IdField; 9] = [IdField::Nac, IdField::Wacn, IdField::SysId, IdField::Rfss, IdField::Site, IdField::ColorCode, IdField::Mcc, IdField::Network, IdField::Ran];
 
     /// As log lines name it.
     pub fn label(self) -> &'static str {
@@ -50,6 +53,7 @@ impl IdField {
             IdField::Rfss => "RFSS",
             IdField::Site => "site",
             IdField::ColorCode => "CC",
+            IdField::Mcc => "MCC",
             IdField::Network => "network",
             IdField::Ran => "RAN",
         }
@@ -64,6 +68,7 @@ impl IdField {
             IdField::Rfss => "rfss",
             IdField::Site => "site",
             IdField::ColorCode => "colorCode",
+            IdField::Mcc => "mcc",
             IdField::Network => "network",
             IdField::Ran => "ran",
         }
@@ -101,15 +106,15 @@ pub fn site_fields(kind: SystemKind) -> &'static [IdField] {
         SystemKind::Edacs => &[IdField::Site],
         // (LTR-Net's site ID, Passport's site number.)
         SystemKind::Ltr => &[IdField::Site],
-        // (The cell's location area.)
-        SystemKind::Tetra => &[IdField::Site],
+        // (The cell's network, MCC and MNC; its colour code; its location area as its site.)
+        SystemKind::Tetra => &[IdField::Mcc, IdField::Network, IdField::ColorCode, IdField::Site],
         // (`Other` is a plugin's reading of a newer recorder's kind: this one never makes it.)
         SystemKind::Conventional | SystemKind::Other => &[],
     }
 }
 
 /// What a site has said about itself (or, as a site lock, what it must say).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Identity(BTreeMap<IdField, u32>);
 
 impl Identity {
@@ -168,20 +173,22 @@ impl Identity {
             rfss: self.rfss(),
             site: self.site(),
             color_code: narrow(IdField::ColorCode),
+            mcc: self.get(IdField::Mcc).map(|v| v as u16),
             network: self.get(IdField::Network),
             ran: narrow(IdField::Ran),
         }
     }
 
-    /// The fields `s` names.
+    /// The fields `s` names. A NAC that means any names none ([`crate::p25::nac_named`]).
     pub fn of_site(s: &SiteIdentity) -> Identity {
         let mut id = Identity::default();
-        id.set_opt(IdField::Nac, s.nac.map(u32::from));
+        id.set_opt(IdField::Nac, s.nac.and_then(crate::p25::nac_named).map(u32::from));
         id.set_opt(IdField::Wacn, s.wacn);
         id.set_opt(IdField::SysId, s.sys_id);
         id.set_opt(IdField::Rfss, s.rfss);
         id.set_opt(IdField::Site, s.site);
         id.set_opt(IdField::ColorCode, s.color_code.map(u32::from));
+        id.set_opt(IdField::Mcc, s.mcc.map(u32::from));
         id.set_opt(IdField::Network, s.network);
         id.set_opt(IdField::Ran, s.ran.map(u32::from));
         id
@@ -232,6 +239,19 @@ mod tests {
         heard.set(IdField::Nac, 0x1a);
         assert_eq!(heard.conflict(&expect, all).as_deref(), Some("NAC 1A (expected 443)"));
         assert!(Identity::default().confirms(&Identity::default(), all));
+    }
+
+    /// An expected NAC of $F7E or $F7F is any NAC (BAAD-B §2.5), as on a
+    /// conventional channel: it locks nothing.
+    #[test]
+    fn an_expected_nac_of_f7e_or_f7f_is_any() {
+        let heard = Identity::default().with(IdField::Nac, 0x443).with(IdField::Site, 4);
+        for nac in [0xf7e, 0xf7f] {
+            let expect = Identity::of_site(&SiteIdentity { nac: Some(nac), site: Some(4), ..Default::default() });
+            assert_eq!(expect.nac(), None, "{nac:X}");
+            assert_eq!(heard.conflict(&expect, &IdField::ALL), None, "{nac:X}");
+        }
+        assert_eq!(Identity::of_site(&SiteIdentity { nac: Some(0x443), ..Default::default() }).nac(), Some(0x443));
     }
 
     /// A lock field the protocol never states is ignored (a SmartNet system
