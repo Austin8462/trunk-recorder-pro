@@ -63,7 +63,11 @@ with `--config` files in different folders never share band plans, talker aliase
   and a delay rule. Notes of your own there survive the interface saving the file. Unknown keys
   anywhere else (inside a source, a channel, `expect`, `unitNames`, a system's own `recording`,
   `m4a`, `ramSpool`, an interface, a plugin's entry, `monitor`) are dropped the next time the file is
-  saved.
+  saved. A signal's `pattern` this version doesn't know (a newer version's) is kept as written too:
+  Start says the signal isn't one it can use.
+- **A key a version stopped reading is refused**, not kept, when keeping it would quietly change what
+  the config does: the message says what to write instead. So far: a plugin delay's
+  `exceptTalkgroups`, and its `talkgroups` written as a list (both v0.7.0: re-enter the delay).
 - **Talkgroups aren't in the config.** Each system's talkgroup file is kept in the
   [store](storage.md); Setup loads and downloads it as Trunk Recorder's CSV.
 - **The interface saves the whole file on every change**, so hand edits made while the app is running
@@ -197,6 +201,14 @@ saying what to fix. The interface runs the same checks as you edit: until the fi
 fixed, **Start** is greyed out (hover over it to see why) and the dashboard pages show the problem in
 a banner with **Open setup**. Every message, and what to do about it, is in
 [Troubleshooting](../troubleshooting.md#start-is-greyed-out-or-not-started).
+
+A number with a range (the recording rules, `maxRecorders`, the RAM spool's size, the M4A bitrate, a
+conventional squelch, a channel's squelch and bandwidth, the demod settings, `storage.commitSeconds`) is
+held to it as it's typed in the interface. One outside it in the file (written by hand, or by a client
+of the API) isn't refused: when the config is read or changed the recorder uses the nearest end of the
+range, and the log says so ("recording.maxRecorders 300 is outside 1–256: 256 is used"). That is what
+runs and what the interface shows; the file keeps the old value until the config is next saved. Every
+range is in the interface protocol's schema (`GET /api/schema`, [docs/api](../api/README.md)).
 
 "Usable bandwidth" is the source's sample rate less its guard band at each edge: see
 [sources.md](sources.md#guard-band-and-usable-bandwidth).

@@ -3,14 +3,14 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rtlsdr_nusb::{Device, DeviceDescriptor, GainConfig, MaybeFuture, RawIq, RxBuffers, RxStream};
 
 use trunk_app::config::Takes;
 
-use super::Deadline;
+use super::{Deadline, FoundRadio, Refused};
 use crate::sdr::{pump, Control, Gain, Radio, Regained, Retuned, Silence, Sink, StreamCheck, Tunable, Wire};
 
 #[derive(Clone, Debug)]
@@ -58,26 +58,28 @@ impl RtlConfig {
 /// Opening a dongle whose tuner rtlsdr-nusb doesn't drive (only R820T / R828D / E4000).
 pub const UNSUPPORTED_TUNER: &str = "its tuner isn't supported natively (only R820T / R828D / E4000; not FC0012, FC0013 or FC2580) — add it as a SoapySDR source with device arguments driver=rtlsdr instead (needs SoapySDR's RTL-SDR module)";
 
-/// Where a dongle is plugged in (its bus and address): one this program has open is known by it
-/// while it stays plugged in, serial or none.
-type Plugged = (String, u8);
-
-/// The dongles this program has open: a search for dongles reports them as recording rather
-/// than open them to ask, and First available passes them over.
-static OPEN: LazyLock<Mutex<HashSet<Plugged>>> = LazyLock::new(Default::default);
-
 /// A dongle plugged in: as the driver lists it (its `index` is its place), and its USB device.
 struct Listed {
     d: DeviceDescriptor,
     usb: Option<nusb::DeviceInfo>,
 }
 
+/// Where a dongle is plugged in (its bus and address).
+type Plugged = (String, u8);
+
+/// What a dongle this recorder has open is known by ([`super::hold`]) while it stays plugged in,
+/// serial or none (several may share one): where it's plugged in ("usb 1 12").
+fn held_as(p: &Plugged) -> String {
+    format!("usb {} {}", p.0, p.1)
+}
+
 impl Listed {
     fn plugged(&self) -> Option<Plugged> {
         self.usb.as_ref().map(|u| (u.bus_id().to_string(), u.device_address()))
     }
-    fn ours(&self) -> bool {
-        self.plugged().is_some_and(|p| OPEN.lock().unwrap().contains(&p))
+    /// The source of this recorder's that has it open.
+    fn open_by(&self) -> Option<trunk_app::config::SourceId> {
+        self.plugged().and_then(|p| super::held("rtlsdr", &held_as(&p)))
     }
 }
 
@@ -90,44 +92,16 @@ fn listed() -> Result<Vec<Listed>, String> {
     Ok(list.into_iter().map(|d| Listed { usb: usb.get(d.index).cloned(), d }).collect())
 }
 
-/// Attached dongles, for the browser: [{serial, product, index, busy, bus}].
-/// `busy`: why it can't be opened now (another program has it, this one is
-/// recording from it), or null.
-pub fn devices() -> Vec<serde_json::Value> {
-    listed()
-        .unwrap_or_default()
+/// The dongles plugged in, in the driver's order (a dongle's place is its index), for a list of
+/// radios ([`super::radios`]): each by its serial ("" none), with its USB bus and the source that
+/// has it open. None is opened to ask anything: whether something else has one is known only from
+/// an open that found it so ([`super::taken`]).
+pub fn found() -> Vec<FoundRadio> {
+    let found = listed().unwrap_or_default();
+    found
         .iter()
-        .map(|l| {
-            let d = &l.d;
-            serde_json::json!({
-                "index": d.index,
-                "serial": d.serial.clone().unwrap_or_default(),
-                "product": d.product.clone().unwrap_or_else(|| "RTL-SDR".into()),
-                "busy": if l.ours() { Some("recording".to_string()) } else { l.usb.as_ref().and_then(busy) },
-                "bus": l.usb.as_ref().map(|u| u.bus_id().to_string()),
-            })
-        })
+        .map(|l| FoundRadio { bus: l.usb.as_ref().map(|u| u.bus_id().to_string()), open_by: l.open_by(), ..FoundRadio::rtl(l.d.serial.clone(), l.d.product.clone()) })
         .collect()
-}
-
-/// Why a dongle can't be opened now, or None: claim its interface and let it
-/// go. Nothing is seized — another program's claim makes this fail (macOS
-/// opens without seizing; Linux detaches kernel drivers such as the DVB one,
-/// as opening it to record does, but never usbfs, i.e. another program).
-fn busy(info: &nusb::DeviceInfo) -> Option<String> {
-    let why = |e: nusb::Error| match e.kind() {
-        nusb::ErrorKind::Busy => "in use by another program".to_string(),
-        nusb::ErrorKind::PermissionDenied => "no permission to open it".to_string(),
-        _ => format!("can't be opened ({e})"),
-    };
-    let name = info.serial_number().map_or_else(|| format!("RTL-SDR on bus {} address {}", info.bus_id(), info.device_address()), |s| format!("RTL-SDR {s}"));
-    let info = info.clone();
-    // (Under the opening lock: this claim could make a radio opening now look busy.)
-    super::open(&name, Deadline::Quick, true, move || {
-        let dev = info.open().wait().map_err(why)?;
-        dev.detach_and_claim_interface(0).wait().map(drop).map_err(why)
-    })
-    .err()
 }
 
 impl Radio for RtlConfig {
@@ -200,39 +174,25 @@ fn gain_set(dev: &Device<RawIq>) -> Gain {
     dev.gain_db().map_or(Gain::Agc, Gain::Db)
 }
 
-/// Keeps a dongle in [`OPEN`] while it streams.
-struct Using(Option<Plugged>);
-
-impl Drop for Using {
-    fn drop(&mut self) {
-        if let Some(s) = &self.0 {
-            OPEN.lock().unwrap().remove(s);
-        }
-    }
-}
-
-/// Open the dongle `cfg` takes among those plugged in now ([`Takes::order`]): the first that
-/// opens, passing over one this program or another has open, and its place in USB.
+/// Open the dongle `cfg` takes among those plugged in now ([`super::open_taken`]): the first that
+/// opens, passing over one this program or another has open, and where it's plugged in.
 fn open_dongle(cfg: &RtlConfig, name: &str) -> Result<(Device<RawIq>, Option<Plugged>), String> {
     let found = listed()?;
     let ids: Vec<&str> = found.iter().map(|l| l.d.serial.as_deref().unwrap_or("")).collect();
-    let mut last = format!("open {name}: {}", cfg.takes.none_left(found.len()));
-    for place in cfg.takes.order(&ids) {
+    super::open_taken("rtlsdr", name, &cfg.takes, &ids, |place| {
         let l = &found[place];
-        if l.ours() {
-            last = format!("open {name}: index {place} is recording already");
-            continue;
+        if l.open_by().is_some() {
+            return Err(Refused::Passed(format!("open {name}: index {place} is recording already")));
         }
         let b = Device::builder().raw_iq().index(place).frequency_hz(cfg.center_hz).sample_rate_hz(cfg.rate_hz).correction_ppm(cfg.ppm.round() as i32);
         let b = b.gain(cfg.gain_db.map_or(GainConfig::Auto, GainConfig::Manual)).bias_tee(cfg.bias_tee);
-        match super::open(name, Deadline::Quick, true, move || Ok(b.open().wait()))? {
-            Ok(dev) => return Ok((dev, l.plugged())),
-            Err(e) if e.kind() == rtlsdr_nusb::ErrorKind::Busy => last = format!("open {name}: index {place}: {e}"),
-            Err(rtlsdr_nusb::Error::UnsupportedTuner) => return Err(format!("open {name}: {UNSUPPORTED_TUNER}")),
-            Err(e) => return Err(format!("open {name}: {e}")),
+        match super::open(name, Deadline::Quick, true, move || Ok(b.open().wait())).map_err(Refused::Failed)? {
+            Ok(dev) => Ok((dev, l.plugged())),
+            Err(e) if e.kind() == rtlsdr_nusb::ErrorKind::Busy => Err(Refused::Taken(format!("open {name}: index {place}: {e}"))),
+            Err(rtlsdr_nusb::Error::UnsupportedTuner) => Err(Refused::Failed(format!("open {name}: {UNSUPPORTED_TUNER}"))),
+            Err(e) => Err(Refused::Failed(format!("open {name}: {e}"))),
         }
-    }
-    Err(last)
+    })
 }
 
 /// A block from the dongle as it arrives: checked ([`StreamCheck`]), then
@@ -247,16 +207,21 @@ fn stream_once(cfg: &RtlConfig, sink: &mut Sink, stop: &AtomicBool, ctl: Option<
     let name = cfg.name();
     let (mut dev, plugged) = open_dongle(cfg, &name)?;
     sink.opened(dev.info().descriptor.serial.clone().unwrap_or_default(), dev.info().descriptor.product.clone().unwrap_or_default());
+    // (Its own until the sink is dropped, after a reset below too: another source taking the first free
+    // dongle mustn't open it in between, and have it reset under it.)
     if let Some(p) = &plugged {
-        OPEN.lock().unwrap().insert(p.clone());
+        sink.holds("rtlsdr", &held_as(p));
     }
-    let _using = Using(plugged);
+    let at = plugged;
     sink.gained(Some(gain_set(&dev)));
     let mut rx = dev.rx_stream_with(cfg.rx_buffers()).map_err(|e| format!("{name} USB transfers: {e}"))?;
     rx.start().wait().map_err(|e| format!("{name}: {e}"))?;
     let mut check = StreamCheck::new(cfg.rate_hz as f64);
     // (A dongle that has sent no samples for this long has stopped.)
     let silent = Silence::BLOCKS;
+    // Silent, replaying itself, or its endpoint refusing again and again: wedged, which a USB reset
+    // may cure (unlike other USB errors, such as being unplugged).
+    let mut stalled = false;
     let result = {
         let mut radio = Rtl { dev: &mut dev, rx: &mut rx, rate: cfg.rate_hz as f64 };
         pump(
@@ -269,11 +234,16 @@ fn stream_once(cfg: &RtlConfig, sink: &mut Sink, stop: &AtomicBool, ctl: Option<
             |radio, sink, silence, _| match radio.rx.next_block(Some(silent)).wait() {
                 Ok(Some(block)) => {
                     silence.heard(Instant::now());
-                    take(&mut check, sink, block.raw_bytes(), block.dropped_samples(), Instant::now())
-                        .map_err(|e| format!("{name} {e}; reopening it. If this keeps happening, unplug it and plug it back in"))
+                    take(&mut check, sink, block.raw_bytes(), block.dropped_samples(), Instant::now()).map_err(|e| {
+                        stalled = true;
+                        format!("{name} {e}; reopening it. If this keeps happening, unplug it and plug it back in")
+                    })
                 }
-                Ok(None) => silence.check(&name, Instant::now()).map(|()| true),
-                Err(e) => Err(format!("{name} USB: {e}")),
+                Ok(None) => silence.check(&name, Instant::now()).map(|()| true).inspect_err(|_| stalled = true),
+                Err(e) => {
+                    stalled |= matches!(e, rtlsdr_nusb::Error::Transfer(nusb::transfer::TransferError::Stall));
+                    Err(format!("{name} USB: {e}"))
+                }
             },
         )
     };
@@ -288,7 +258,29 @@ fn stream_once(cfg: &RtlConfig, sink: &mut Sink, stop: &AtomicBool, ctl: Option<
         );
     }
     let _ = dev.shutdown().wait();
+    drop(dev);
+    if let (Err(_), Some(at)) = (&result, at)
+        && stalled
+        && sink.may_reset()
+        && cfg!(not(windows))
+    {
+        match reset_usb(&name, at) {
+            Ok(()) => sink.reset(format!("{name} stalled: reset its USB device, as if unplugged and plugged back in")),
+            Err(e) => log::warn!("{name}: couldn't reset its USB device: {e}"),
+        }
+    }
     result
+}
+
+/// Reset the USB device of the dongle plugged in at `at`: one whose stream stopped often comes
+/// back from this (nusb can't on Windows). Under the opening lock and its deadline, as an open.
+fn reset_usb(name: &str, at: Plugged) -> Result<(), String> {
+    super::open(name, Deadline::Quick, true, move || {
+        let usb = nusb::list_devices().wait().map_err(|e| format!("USB: {e}"))?;
+        let info = usb.into_iter().find(|u| u.bus_id() == at.0 && u.device_address() == at.1).ok_or("it's no longer plugged in")?;
+        let dev = info.open().wait().map_err(|e| e.to_string())?;
+        dev.reset().wait().map_err(|e| e.to_string())
+    })
 }
 
 fn rx_stats_unknown() -> rtlsdr_nusb::StreamingStats {

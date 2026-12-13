@@ -63,12 +63,11 @@ use std::sync::Arc;
 
 use super::calls::{Call, CallConfig, CallEnd, CallEvent, CallIds, CallManager, CallSource, CarriesOn, Flags, Policy, Voice};
 use super::engine::{Event, LiveAudio, Pins, SourceConfig, SystemConfig, Tuning};
-use super::inband::InBandSpec;
 use super::record::RecordedOn;
 use super::recorded::Recorded;
 use super::tally::{CopyTally, FrameCount};
 use super::tape::{Tapes, VoiceTape};
-use super::taps::{OnAir, Streams, TapSet};
+use super::taps::{OnAir, Streams};
 use super::voice::CipherId;
 use super::talkgroups::{Talkgroup, Talkgroups};
 use super::voice::TrackerOut;
@@ -388,7 +387,7 @@ impl Access {
             let nac = match body {
                 "" if tg.is_some() => None,
                 _ if body.is_empty() || body.len() > 3 => return Err(bad()),
-                _ => Some(u16::from_str_radix(body, 16).map_err(|_| bad())?).filter(|&n| n != 0xf7e && n != 0xf7f),
+                _ => crate::p25::nac_named(u16::from_str_radix(body, 16).map_err(|_| bad())?),
             };
             return Ok((nac.is_some() || tg.is_some()).then_some(Access::P25 { nac, tg }));
         }
@@ -743,8 +742,13 @@ struct Open {
     /// Per slot: a cipher heard ahead of any voice (a P25 HDU in a run of
     /// its own), for the voice that follows it.
     cipher_ahead: [Option<CipherId>; 2],
+    /// Per slot: traffic no row takes ([`Conventional::collect`]), from then until a row takes
+    /// some or the carrier drops. Off on its tape.
+    refused: [bool; 2],
     /// Its signal taps' streams.
     streams: Streams,
+    /// What it is decoded with: its calls' in-band detectors are of it ([`Decoding::inband`]).
+    decoding: Decoding,
 }
 
 impl Open {
@@ -860,6 +864,8 @@ struct Chan {
     /// Its squelch, learned ([`ConvChannel::auto_squelch`]).
     auto: Option<AutoSquelch>,
     open: Option<Open>,
+    /// How many times it panicked and was closed (left off: it stays closed).
+    resets: crate::panics::Resets,
 }
 
 impl Chan {
@@ -903,8 +909,6 @@ pub struct Conventional {
     bank_cfg: BankConfig,
     chans: Vec<Chan>,
     floors: Vec<Floor>,
-    /// The systems switched off while the run goes on ([`Conventional::set_enabled`]): their channels don't open.
-    disabled: std::collections::BTreeSet<usize>,
 }
 
 /// A channel's widths, from its mode (and an analog one's bandwidth), worked out once.
@@ -944,28 +948,26 @@ struct CallRules<'a> {
     /// When a call is over, split, a transmission of its own, and recorded
     /// at all: the system's, as its trunked calls' ([`CallConfig::quiet`], [`CallConfig::gate`]).
     calls: &'a CallConfig,
-    /// The system's talkgroup names.
-    talkgroups: &'a Talkgroups,
-    /// Its encryption keys.
-    keys: Option<&'a Arc<Keyring>>,
-    /// Its signal taps.
-    taps: TapSet,
-    /// How much its tones may vary and still be one, dB ([`SystemConfig::tone_steady_db`]).
-    tone_steady_db: f32,
+    /// What its calls are recorded by ([`CallConfig::gate`]): the system's, as its trunked calls'
+    /// ([`SystemConfig::policy`]).
+    policy: Policy<'a>,
+    /// The system: what its channels are decoded with ([`SystemConfig::decoding`]) and tapped by.
+    sys: &'a SystemConfig,
 }
 
 impl<'a> CallRules<'a> {
     fn of(sys: &'a SystemConfig) -> Self {
-        CallRules { calls: &sys.calls, talkgroups: &sys.talkgroups, keys: sys.keys.as_ref(), taps: sys.taps, tone_steady_db: sys.tone_steady_db }
-    }
-
-    /// What its calls are recorded by ([`CallConfig::gate`]).
-    fn policy(&self) -> Policy<'a> {
-        Policy { talkgroups: self.talkgroups, can_decrypt: self.keys.is_some() }
+        CallRules { calls: &sys.calls, policy: sys.policy(), sys }
     }
 }
 
 impl Conventional {
+    /// Channel `i`'s receiver while it's open (a test puts a broken one in its place).
+    #[cfg(test)]
+    pub(super) fn open_voice(&mut self, i: usize) -> Option<&mut Box<dyn VoiceDecoder>> {
+        self.chans.get_mut(i)?.open.as_mut().map(|o| &mut o.voice)
+    }
+
     /// `sources`: the engine's. A channel no source can hear ([`ConvChannel::heard_on`]) is an error.
     pub fn new(channels: &[ConvChannel], sources: &[SourceConfig], cfg: ConvConfig, bank_cfg: BankConfig) -> Result<Self, String> {
         let mut chans = Vec::new();
@@ -1001,7 +1003,7 @@ impl Conventional {
             let tune_ref = !mode.analog() && rows.iter().any(|r| r.tune_ref);
             let watch = (mode == ConvMode::Am && pick.is_none()).then(am::LineWatch::default);
             let auto = rows.iter().all(|r| r.auto_squelch).then(AutoSquelch::default);
-            chans.push(Chan { freq_hz, chosen: mode, system, analog, shape, squelch_db, rows, routed, skipped: [None, None], tally: CopyTally::default(), source: src, tuning, tune_ref, offset_hz, pick, slice, power: 0.0, watch, ignored: Vec::new(), bar_db: bar, raised: false, auto, open: None });
+            chans.push(Chan { freq_hz, chosen: mode, system, analog, shape, squelch_db, rows, routed, skipped: [None, None], tally: CopyTally::default(), source: src, tuning, tune_ref, offset_hz, pick, slice, power: 0.0, watch, ignored: Vec::new(), bar_db: bar, raised: false, auto, open: None, resets: Default::default() });
         }
         if !outside.is_empty() {
             return Err(format!("Conventional channel(s) outside every source's bandwidth: {} MHz — move a center frequency or disable them.", outside.join(", ")));
@@ -1016,7 +1018,7 @@ impl Conventional {
                 Floor { slices: vec![0.0; n], scratch: vec![0.0; n], next_s: 0.0, primed: false }
             })
             .collect();
-        Ok(Conventional { cfg, bank_cfg, chans, floors, tape_sink: Tapes::default(), disabled: Default::default() })
+        Ok(Conventional { cfg, bank_cfg, chans, floors, tape_sink: Tapes::default() })
     }
 
     /// Whether `channels` can run together: rows on one frequency have one
@@ -1082,6 +1084,12 @@ impl Conventional {
         }
     }
 
+    /// The channels left off after their decoding's panics ([`crate::panics::Resets`], till
+    /// recording starts again): each one's system and frequency, Hz.
+    pub fn left_off(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.chans.iter().filter(|c| c.resets.left_off()).map(|c| (c.system, c.freq_hz))
+    }
+
     /// Heads open now.
     pub fn open_count(&self) -> usize {
         self.chans.iter().filter(|c| c.open.is_some()).count()
@@ -1145,13 +1153,14 @@ impl Conventional {
     }
 
     /// After a block ran on `source` (whose clock reads `now_s`).
-    /// `ids`: the engine's call ids. `systems`: the engine's (a channel's `system` indexes them).
+    /// `ids`: the engine's call ids. `system`: the engine's systems (a channel's `system` indexes
+    /// them), None for one switched off while the run goes on (its channels don't open).
     /// `gap`: the block is silence standing in for samples that never came
     /// ([`super::Engine::push_gap`]): calls open run on, nothing new opens,
     /// and the noise floor is left as it was. `tuning`: where the source
     /// puts channels now, which a channel takes up between calls.
     #[allow(clippy::too_many_arguments)]
-    pub fn on_block<'s>(&mut self, source: usize, front: &mut Front, now_s: f64, gap: bool, tuning: Tuning, ids: &CallIds, system: &dyn Fn(usize) -> &'s SystemConfig, out: &mut Vec<ConvOut>) {
+    pub fn on_block<'s>(&mut self, source: usize, front: &mut Front, now_s: f64, gap: bool, tuning: Tuning, ids: &CallIds, system: &dyn Fn(usize) -> Option<&'s SystemConfig>, out: &mut Vec<ConvOut>) {
         if !self.chans.iter().any(|c| c.source == source) {
             return;
         }
@@ -1178,105 +1187,122 @@ impl Conventional {
         let dflt = self.cfg.squelch_db;
         let mut bins = Vec::new();
         for (idx, ch) in self.chans.iter_mut().enumerate() {
-            if ch.source != source || self.disabled.contains(&ch.system) {
+            if ch.source != source || ch.resets.left_off() {
                 continue;
             }
-            let rules = &CallRules::of(system(ch.system));
-            let floor = self.floors[source].slices[ch.slice].max(1e-30);
-            // (A stream's channel: its audio's power.)
-            let Some(bp) = front.power(ch.offset_hz, ch.shape.detect_half_bw, ch.pick) else { continue };
-            ch.power = if ch.power == 0.0 { bp } else { ch.power + a * (bp - ch.power) };
-            let snr_db = match (&mut ch.watch, front.air()) {
-                _ if gap => f64::NEG_INFINITY,
-                // AM: its carrier's line, above where noise alone puts the strongest bins
-                // (steady lines left out), or its band power, whichever is the stronger.
-                (Some(w), Some(chz)) => {
-                    let first = chz.band_bins(ch.offset_hz, ch.shape.detect_half_bw, &mut bins);
-                    w.update(&bins, first, chz.bin_hz(), floor, chz.block_seconds(), a).max(10.0 * (ch.power / floor).log10())
+            let Some(sys) = system(ch.system) else { continue };
+            let ran = crate::panics::caught(|| {
+                let rules = &CallRules::of(sys);
+                let floor = self.floors[source].slices[ch.slice].max(1e-30);
+                // (A stream's channel: its audio's power.)
+                let Some(bp) = front.power(ch.offset_hz, ch.shape.detect_half_bw, ch.pick) else { return };
+                ch.power = if ch.power == 0.0 { bp } else { ch.power + a * (bp - ch.power) };
+                let snr_db = match (&mut ch.watch, front.air()) {
+                    _ if gap => f64::NEG_INFINITY,
+                    // AM: its carrier's line, above where noise alone puts the strongest bins
+                    // (steady lines left out), or its band power, whichever is the stronger.
+                    (Some(w), Some(chz)) => {
+                        let first = chz.band_bins(ch.offset_hz, ch.shape.detect_half_bw, &mut bins);
+                        w.update(&bins, first, chz.bin_hz(), floor, chz.block_seconds(), a).max(10.0 * (ch.power / floor).log10())
+                    }
+                    _ => 10.0 * (ch.power / floor).log10(),
+                };
+                // (The receiver's own squelch, and reception, go by the configured threshold: a learned one
+                // only decides what opens the channel.)
+                let base = ch.base_db(dflt);
+                let learned = ch.learned_db(dflt);
+                let meter_thr = front.threshold(floor, ch.shape.meter_bw, (base - CLOSE_BELOW_DB).max(3.0));
+                if ch.open.is_none() {
+                    if ch.raised && snr_db < learned {
+                        ch.raised = false;
+                    }
+                    if !ch.raised {
+                        ch.bar_db = learned;
+                    }
+                    // Under a learned squelch, now and then one is let in anyway: what it carries keeps the learning honest.
+                    let probe = snr_db >= base && snr_db < ch.bar_db && !ch.raised && ch.auto.as_mut().is_some_and(|a| a.probe_due(now_s));
+                    if snr_db >= ch.bar_db || probe {
+                        Self::open(ch, front, now_s, self.cfg.preroll_s, self.tape_sink.on(), self.bank_cfg, self.cfg.vocoder, meter_thr, idx as u32, ids, rules, out);
+                    }
+                    return;
                 }
-                _ => 10.0 * (ch.power / floor).log10(),
-            };
-            // (The receiver's own squelch, and reception, go by the configured threshold: a learned one
-            // only decides what opens the channel.)
-            let base = ch.base_db(dflt);
-            let learned = ch.learned_db(dflt);
-            let meter_thr = front.threshold(floor, ch.shape.meter_bw, (base - CLOSE_BELOW_DB).max(3.0));
-            if ch.open.is_none() {
-                if ch.raised && snr_db < learned {
-                    ch.raised = false;
-                }
-                if !ch.raised {
-                    ch.bar_db = learned;
-                }
-                // Under a learned squelch, now and then one is let in anyway: what it carries keeps the learning honest.
-                let probe = snr_db >= base && snr_db < ch.bar_db && !ch.raised && ch.auto.as_mut().is_some_and(|a| a.probe_due(now_s));
-                if snr_db >= ch.bar_db || probe {
-                    Self::open(ch, front, now_s, self.cfg.preroll_s, self.tape_sink.on(), self.bank_cfg, self.cfg.vocoder, meter_thr, idx as u32, ids, rules, out);
-                }
-                continue;
-            }
-            let o = ch.open.as_mut().unwrap();
-            o.peak_db = o.peak_db.max(snr_db);
-            let o = ch.open.as_ref().unwrap();
-            let Some(samples) = front.output(o.head, ch.pick) else { continue };
-            if let Some(w) = &ch.watch {
-                // A spur learned while it's open isn't listened to either.
-                let ignore = w.ignored();
-                if ignore != ch.ignored {
-                    ch.open.as_mut().unwrap().voice.set_ignore(&ignore);
-                    ch.ignored = ignore;
-                }
-            }
-            Self::run(ch, &samples, now_s, meter_thr, idx as u32, ids, rules, out);
-            // Reception: the channel's power while its carrier is up, against the floor (both as a channel's head would see them).
-            if snr_db >= base {
-                let bw = ch.shape.meter_bw;
-                let (sig, noise) = (front.noise_in_band(ch.power, bw), front.noise_in_band(floor, bw));
-                for l in ch.open.as_mut().unwrap().live.iter_mut().flatten() {
-                    if now_s - l.call.last_audio_s < 0.5 {
-                        l.rec.reception.signal(sig);
-                        l.rec.reception.noise(noise);
+                let o = ch.open.as_mut().unwrap();
+                o.peak_db = o.peak_db.max(snr_db);
+                let o = ch.open.as_ref().unwrap();
+                let Some(samples) = front.output(o.head, ch.pick) else { return };
+                if let Some(w) = &ch.watch {
+                    // A spur learned while it's open isn't listened to either.
+                    let ignore = w.ignored();
+                    if ignore != ch.ignored {
+                        ch.open.as_mut().unwrap().voice.set_ignore(&ignore);
+                        ch.ignored = ignore;
                     }
                 }
-            }
-            // Wind down.
-            let (on, tune) = (ch.on(idx), ch.tune_ref);
-            let Open { live, judged, .. } = ch.open.as_mut().unwrap();
-            for live in live.iter_mut() {
-                if live.as_ref().is_some_and(|l| rules.calls.quiet(&l.call, now_s)) {
-                    Open::judged(judged, Self::end(live.take().unwrap(), CallEnd::Timeout, on, tune, out));
-                }
-            }
-            let o = ch.open.as_ref().unwrap();
-            if o.live.iter().all(Option::is_none) && now_s - o.last_carrier_s.max(o.opened_s) > CLOSE_HANG_S && now_s >= o.held_until_s {
-                if !o.carrier_seen {
-                    // The meter never confirmed it: leakage or a spur. Wait
-                    // for the band to rise further (or fall back) first.
-                    ch.bar_db = snr_db + FALSE_OPEN_RAISE_DB;
-                    ch.raised = true;
-                }
-                if ch.open.as_ref().unwrap().voice.resolved().is_none() {
-                    // An auto channel that closes undecided (a call shorter than its wait) settles now, its call ending with it
-                    // (as of when the carrier went, not the hang after).
-                    let ended_s = ch.open.as_ref().unwrap().last_carrier_s;
-                    Self::flush_open(ch, ended_s, idx as u32, ids, rules, out);
-                    let Open { live, judged, .. } = ch.open.as_mut().unwrap();
-                    for l in live.iter_mut().filter_map(Option::take) {
-                        Open::judged(judged, Self::end(l, CallEnd::Timeout, on, tune, out));
+                Self::run(ch, &samples, now_s, meter_thr, idx as u32, ids, rules, out);
+                // Reception: the channel's power while its carrier is up, against the floor (both as a channel's head would see them).
+                if snr_db >= base {
+                    let bw = ch.shape.meter_bw;
+                    let (sig, noise) = (front.noise_in_band(ch.power, bw), front.noise_in_band(floor, bw));
+                    for l in ch.open.as_mut().unwrap().live.iter_mut().flatten() {
+                        if now_s - l.call.last_audio_s < 0.5 {
+                            l.rec.reception.signal(sig);
+                            l.rec.reception.noise(noise);
+                        }
                     }
                 }
-                let mut o = ch.open.take().unwrap();
-                if let (Some(head), Some(chz)) = (o.head, front.air_mut()) {
-                    chz.remove_head(head);
+                // Wind down.
+                let (on, tune) = (ch.on(idx), ch.tune_ref);
+                let Open { live, judged, .. } = ch.open.as_mut().unwrap();
+                for live in live.iter_mut() {
+                    if live.as_ref().is_some_and(|l| rules.calls.quiet(&l.call, now_s)) {
+                        Open::judged(judged, Self::end(live.take().unwrap(), CallEnd::Timeout, on, tune, out));
+                    }
                 }
-                // What it carried, for the squelch to learn from. A digital channel that opened and
-                // decoded nothing (no sync: a carrier, the band) heard noise.
-                let digital = !ch.chosen.analog();
-                if let (Some(a), Some(speech)) = (ch.auto.as_mut(), o.speech().or(digital.then_some(false))) {
-                    a.seen(now_s, o.peak_db, speech, base);
+                let o = ch.open.as_ref().unwrap();
+                if o.live.iter().all(Option::is_none) && now_s - o.last_carrier_s.max(o.opened_s) > CLOSE_HANG_S && now_s >= o.held_until_s {
+                    if !o.carrier_seen {
+                        // The meter never confirmed it: leakage or a spur. Wait
+                        // for the band to rise further (or fall back) first.
+                        ch.bar_db = snr_db + FALSE_OPEN_RAISE_DB;
+                        ch.raised = true;
+                    }
+                    if ch.open.as_ref().unwrap().voice.resolved().is_none() {
+                        // An auto channel that closes undecided (a call shorter than its wait) settles now, its call ending with it
+                        // (as of when the carrier went, not the hang after).
+                        let ended_s = ch.open.as_ref().unwrap().last_carrier_s;
+                        Self::flush_open(ch, ended_s, idx as u32, ids, rules, out);
+                        let Open { live, judged, .. } = ch.open.as_mut().unwrap();
+                        for l in live.iter_mut().filter_map(Option::take) {
+                            Open::judged(judged, Self::end(l, CallEnd::Timeout, on, tune, out));
+                        }
+                    }
+                    let mut o = ch.open.take().unwrap();
+                    if let (Some(head), Some(chz)) = (o.head, front.air_mut()) {
+                        chz.remove_head(head);
+                    }
+                    // What it carried, for the squelch to learn from. A digital channel that opened and
+                    // decoded nothing (no sync: a carrier, the band) heard noise.
+                    let digital = !ch.chosen.analog();
+                    if let (Some(a), Some(speech)) = (ch.auto.as_mut(), o.speech().or(digital.then_some(false))) {
+                        a.seen(now_s, o.peak_db, speech, base);
+                    }
+                    o.tapped(None, now_s, out);
+                    keep_tape(&self.tape_sink, &mut o);
                 }
-                o.tapped(None, now_s, out);
-                keep_tape(&self.tape_sink, &mut o);
+            });
+            // A panic (a receiver's or a detector's bug on some air): the channel closes, its calls
+            // ended, and opens afresh on the next carrier.
+            if let Err(why) = ran {
+                if let Some(o) = ch.open.take() {
+                    if let (Some(head), Some(chz)) = (o.head, front.air_mut()) {
+                        chz.remove_head(head);
+                    }
+                    let (on, tune) = (ch.on(idx), ch.tune_ref);
+                    for l in o.live.into_iter().flatten() {
+                        let _ = crate::panics::caught(|| Self::end(l, CallEnd::DecoderFailed, on, tune, out));
+                    }
+                }
+                ch.resets.panicked(Some(ch.system as u16), None, &crate::panics::channel(ch.freq_hz), &why);
             }
         }
     }
@@ -1305,20 +1331,21 @@ impl Conventional {
         // (On the engine's clock: `now_s` is this source's, offset included.)
         let t0 = start_sample as f64 / fs + (now_s - front.sample_position() as f64 / fs);
         // (No conventional mode's codec needs tables of its own.)
-        let decoding = Decoding { vocoder, bank: bank_cfg, analog: ch.analog, keys: rules.keys.cloned(), taps: rules.taps, tone_steady_db: rules.tone_steady_db, codecs: Default::default() };
+        let decoding = rules.sys.decoding(vocoder, bank_cfg, ch.analog, Default::default());
         // (FM: its squelch set on every run, from the noise floor.)
         let spec = VoiceSpec {
             // For the tone detector.
             subaudible: ch.mode().has_fm(),
             audio: ch.pick.is_some(),
+            conventional: true,
             ignore_hz: ch.ignored.clone(),
             ..VoiceSpec::for_channel(kind, rate, t0, ch.freq_hz, meter_thr, &decoding)
         };
         let voice = voice::build(&spec);
         // (A tape is of the air: a stream's audio is kept as its calls are.)
-        let tape = (tapes && head.is_some()).then(|| VoiceTape::new(spec, ch.freq_hz));
+        let tape = (tapes && head.is_some()).then(|| VoiceTape::new(spec, ch.freq_hz, None));
         let meter = (!ch.mode().analog()).then(|| ChannelFilter::new(rate));
-        ch.open = Some(Open { tape, head, voice, meter, opened_s: now_s, carrier_seen: false, last_carrier_s: now_s, peak_db: f64::NEG_INFINITY, judged: [0, 0], live: [None, None], held_until_s: 0.0, tx: None, cipher_ahead: [None; 2], streams: Streams::new(rules.taps, ch.system as u16, ch.freq_hz, rate) });
+        ch.open = Some(Open { tape, head, voice, meter, opened_s: now_s, carrier_seen: false, last_carrier_s: now_s, peak_db: f64::NEG_INFINITY, judged: [0, 0], live: [None, None], held_until_s: 0.0, tx: None, cipher_ahead: [None; 2], refused: [false; 2], streams: Streams::new(rules.sys.taps, ch.system as u16, ch.freq_hz, rate), decoding });
         Self::run(ch, &pre, now_s, meter_thr, num, ids, rules, out);
     }
 
@@ -1332,10 +1359,6 @@ impl Conventional {
             Samples::Iq(iq) => {
                 // Digital: the carrier by the meter; analog: by the decoder's squelch, at the same threshold.
                 let metered = o.meter.as_mut().map(|m| m.meter(iq) > meter_thr);
-                let slots = o.live.each_ref().map(|l| l.is_some());
-                if let Some(t) = &mut o.tape {
-                    t.run(iq, VoiceParams::default(), [slots[0], slots[1], false, false], meter_thr);
-                }
                 o.voice.push(iq, &mut vout);
                 metered
             }
@@ -1360,7 +1383,15 @@ impl Conventional {
         for (slot, h) in heard.into_iter().enumerate() {
             Self::slot_call(ch, slot, h, now_s, num, ids, rules, out);
         }
-        ch.open.as_mut().unwrap().tapped(Some(samples.len()), now_s, out);
+        let o = ch.open.as_mut().unwrap();
+        // (Taped once routed: which slots' traffic a row refused is known only then.)
+        if let (Some(t), Samples::Iq(iq)) = (&mut o.tape, samples) {
+            t.run(iq, VoiceParams::default(), [!o.refused[0], !o.refused[1], false, false], meter_thr);
+        }
+        if !carrier {
+            o.refused = [false; 2];
+        }
+        o.tapped(Some(samples.len()), now_s, out);
     }
 
     /// What the channel's receiver put out, gathered for each slot's call
@@ -1409,17 +1440,24 @@ impl Conventional {
                 *ahead = None;
             }
         }
+        let mut refused = [false; 2];
         if ch.routed && mode == ConvMode::Fm {
             if let Some(code) = Self::route(&ch.rows, &mut o.tx, &mut heard[0], carrier) {
+                refused[0] = true;
                 Self::skip(&mut ch.skipped[0], &mut ch.tally, ch.freq_hz, code, now_s, rules, out);
             }
         }
         if ch.routed && mode != ConvMode::Fm {
             for (slot, h) in heard.iter_mut().enumerate() {
                 if let Some(code) = Self::route_digital(&ch.rows, slot, h) {
+                    refused[slot] = true;
                     Self::skip(&mut ch.skipped[slot], &mut ch.tally, ch.freq_hz, code, now_s, rules, out);
                 }
             }
+        }
+        // (A refused transmission stays refused through its gaps, until a row takes some.)
+        for (slot, h) in heard.iter().enumerate() {
+            o.refused[slot] = refused[slot] || (o.refused[slot] && h.row.is_none());
         }
         heard
     }
@@ -1563,9 +1601,9 @@ impl Conventional {
         let mode = ch.mode();
         // (An auto decoder puts nothing out before it settles, so what was heard is a settled mode's.)
         let Some(voice) = mode.voice(slot as u8, h.color_code) else { return };
-        let fm = (mode == ConvMode::Fm).then_some(ch.analog.deemph_tau_s);
-        let spec = InBandSpec { units: fm, subaudible: fm.is_some(), steady_db: rules.tone_steady_db };
+        let fm = mode == ConvMode::Fm;
         let o = ch.open.as_mut().unwrap();
+        let spec = o.decoding.inband(fm, fm);
         // The talkgroup: the row's, else the air's, else the row's default.
         let r = h.row.unwrap_or(0);
         let row = &ch.rows[r];
@@ -1608,7 +1646,7 @@ impl Conventional {
                     o.live[slot] = Some(n);
                 }
             } else if air_tg.is_some() && ota.is_none() {
-                let info = Self::names(row, tg, rules.talkgroups);
+                let info = Self::names(row, tg, rules.policy.talkgroups);
                 l.call.talkgroup_ota = air_tg;
                 if l.call.talkgroup != tg {
                     l.call.talkgroup = tg;
@@ -1617,13 +1655,13 @@ impl Conventional {
                     // Gated again as the talkgroup it turned out to be (as a trunked call
                     // is when a patch names it): an ignored one stops being recorded, and
                     // one skipped as unknown is recorded from here.
-                    CallManager::admit(&mut l.call, rules.calls, rules.policy(), &mut Channel);
+                    CallManager::admit(&mut l.call, rules.calls, rules.policy, &mut Channel);
                 }
                 out.push(ConvOut::Call(CallEvent::Update(l.call.clone())));
             }
         }
         if o.live[slot].is_none() {
-            let talkgroup_info = Self::names(row, tg, rules.talkgroups);
+            let talkgroup_info = Self::names(row, tg, rules.policy.talkgroups);
             let mut call = Call {
                 talkgroup_ota: air_tg,
                 last_update_s: now_s,
@@ -1637,7 +1675,7 @@ impl Conventional {
                 ..Call::begin(ids.next(), ch.system as u16, None, tg, talkgroup_info, ch.freq_hz.round() as u64, voice, from_s, now_s)
             };
             // Recorded as a trunked call is: not an ignored talkgroup, nor (asked so) an unknown or encrypted one.
-            CallManager::admit(&mut call, rules.calls, rules.policy(), &mut Channel);
+            CallManager::admit(&mut call, rules.calls, rules.policy, &mut Channel);
             out.push(ConvOut::Call(CallEvent::Start(call.clone())));
             o.live[slot] = Some(Live { call, rec: Recorded::new(spec), row: r });
         }
@@ -1740,15 +1778,10 @@ impl Conventional {
         speech
     }
 
-    /// System `system`'s channels switched on or off (`on`) while the rest go on. Off: an open
-    /// one closes as at the end of input ([`Conventional::close`]) and none opens until it's on
-    /// again. The heads to take off their sources, as (source, head).
-    pub fn set_enabled<'s>(&mut self, system: usize, on: bool, now_s: f64, ids: &CallIds, systems: &dyn Fn(usize) -> &'s SystemConfig, out: &mut Vec<ConvOut>) -> Vec<(usize, HeadId)> {
-        if on {
-            self.disabled.remove(&system);
-            return Vec::new();
-        }
-        self.disabled.insert(system);
+    /// System `system` switched off while the rest go on: its open channels close as at the end of
+    /// input ([`Conventional::close`]); none opens while the engine has it off (its switch is the
+    /// engine's, read by [`Conventional::on_block`]). The heads to take off their sources, as (source, head).
+    pub fn switch_off<'s>(&mut self, system: usize, now_s: f64, ids: &CallIds, systems: &dyn Fn(usize) -> &'s SystemConfig, out: &mut Vec<ConvOut>) -> Vec<(usize, HeadId)> {
         self.close(|c| c.system == system, now_s, ids, systems, out)
     }
 
@@ -1837,7 +1870,7 @@ mod tests {
     fn run_on(sources: usize, fs: f64, secs: f64, txs: &mut [Tx], channels: Vec<ConvChannel>, systems: Vec<SystemConfig>, mut gap: Option<(f64, f64)>) -> Run {
         let center = 155_000_000.0;
         let cfg = EngineConfig {
-            sources: vec![SourceConfig { center_hz: center, rate_hz: fs, auto_tune: false, guard_hz: crate::trunk::DEFAULT_GUARD_HZ, audio: false }; sources],
+            sources: vec![SourceConfig { center_hz: center, rate_hz: fs, auto_tune: false, guard_hz: crate::trunk::DEFAULT_GUARD_HZ, ..Default::default() }; sources],
             conventional: channels,
             systems,
             ..Default::default()
@@ -1950,7 +1983,7 @@ mod tests {
         keys.add(ALGID_AES_256, Some(0x4319), key, vec![]).unwrap();
         let sys = SystemConfig { keys: Some(Arc::new(keys)), ..conv_system("conv") };
         let cfg = EngineConfig {
-            sources: vec![SourceConfig { center_hz: center, rate_hz: fs, auto_tune: false, guard_hz: crate::trunk::DEFAULT_GUARD_HZ, audio: false }],
+            sources: vec![SourceConfig { center_hz: center, rate_hz: fs, auto_tune: false, guard_hz: crate::trunk::DEFAULT_GUARD_HZ, ..Default::default() }],
             conventional: vec![ConvChannel::new(freq, ConvMode::P25)],
             systems: vec![sys],
             ..Default::default()
@@ -1965,6 +1998,20 @@ mod tests {
         assert_eq!((c.talkgroup, c.talkgroup_ota), (716, Some(716)));
         assert!(c.encrypted && c.decrypted);
         assert_eq!(c.cipher, Some(CipherId { algid: ALGID_AES_256, keyid: 0x4319 }));
+    }
+
+    /// A conventional system records encrypted calls to decrypt them by the trunked rule: only
+    /// with a key in its keyring, not with an empty one.
+    #[test]
+    fn an_empty_keyring_decrypts_nothing() {
+        use crate::p25::crypt::{Keyring, ALGID_AES_256};
+        let mut one = Keyring::default();
+        one.add(ALGID_AES_256, Some(0x4319), vec![0x5a; 32], vec![]).unwrap();
+        for (keys, can) in [(None, false), (Some(Keyring::default()), false), (Some(one), true)] {
+            let sys = SystemConfig { keys: keys.map(Arc::new), ..conv_system("conv") };
+            let rules = CallRules::of(&sys);
+            assert_eq!((rules.policy.can_decrypt, sys.policy().can_decrypt), (can, can), "{:?}", sys.keys.as_ref().map(|k| k.is_empty()));
+        }
     }
 
     /// Plain P25 voice on a channel given as `mode`: its calls.
@@ -1997,7 +2044,7 @@ mod tests {
         }
         crate::nxdn::synth::add_noise(&mut iq, 0.003, &mut 9);
         let cfg = EngineConfig {
-            sources: vec![SourceConfig { center_hz: center, rate_hz: fs, auto_tune: false, guard_hz: crate::trunk::DEFAULT_GUARD_HZ, audio: false }],
+            sources: vec![SourceConfig { center_hz: center, rate_hz: fs, auto_tune: false, guard_hz: crate::trunk::DEFAULT_GUARD_HZ, ..Default::default() }],
             conventional: vec![ch],
             systems: vec![sys],
             ..Default::default()
@@ -2613,7 +2660,7 @@ mod tests {
             crate::nxdn::synth::add_noise(&mut iq, 0.003, &mut 9);
             let row = ConvChannel { talkgroup: Some(1), tune_ref, ..ConvChannel::new(freq, ConvMode::P25) };
             let cfg = EngineConfig {
-                sources: vec![SourceConfig { center_hz: center, rate_hz: fs, auto_tune: true, guard_hz: crate::trunk::DEFAULT_GUARD_HZ, audio: false }],
+                sources: vec![SourceConfig { center_hz: center, rate_hz: fs, auto_tune: true, guard_hz: crate::trunk::DEFAULT_GUARD_HZ, ..Default::default() }],
                 conventional: vec![row],
                 systems: vec![conv_system("conv")],
                 ..Default::default()
@@ -2641,6 +2688,20 @@ mod tests {
 
     /// [`p25_calls`], with the system's talkgroup file.
     fn p25_calls_of(txs: &[(f64, u16, u16)], rows: Vec<ConvChannel>, secs: f64, talkgroups: Talkgroups) -> (Vec<(Call, String)>, Vec<String>) {
+        let e = p25_engine(txs, rows, secs, talkgroups, false);
+        let (mut calls, mut skipped) = (Vec::new(), Vec::new());
+        for ev in e.drain_events() {
+            match ev {
+                Event::Concluded(k) => calls.push((k.call.clone(), k.record.to_json())),
+                Event::ConvSkipped { code, .. } => skipped.push(code),
+                _ => {}
+            }
+        }
+        (calls, skipped)
+    }
+
+    /// [`p25_calls_of`]'s engine, run to the end (`tapes`: its channels taped).
+    fn p25_engine(txs: &[(f64, u16, u16)], rows: Vec<ConvChannel>, secs: f64, talkgroups: Talkgroups, tapes: bool) -> Engine {
         use crate::p25::synth::{dibits, imbe, modulate, Tx};
         let (fs, center, freq) = (480_000.0, 155_000_000.0, 155_050_000.0);
         let mut x = 3u32;
@@ -2667,9 +2728,10 @@ mod tests {
         }
         crate::nxdn::synth::add_noise(&mut iq, 0.003, &mut 9);
         let cfg = EngineConfig {
-            sources: vec![SourceConfig { center_hz: center, rate_hz: fs, auto_tune: false, guard_hz: crate::trunk::DEFAULT_GUARD_HZ, audio: false }],
+            sources: vec![SourceConfig { center_hz: center, rate_hz: fs, auto_tune: false, guard_hz: crate::trunk::DEFAULT_GUARD_HZ, ..Default::default() }],
             conventional: rows.into_iter().map(|r| ConvChannel { freq_hz: freq, ..r }).collect(),
             systems: vec![SystemConfig { talkgroups, ..conv_system("conv") }],
+            tapes,
             ..Default::default()
         };
         let e = Engine::new(cfg).unwrap();
@@ -2677,15 +2739,7 @@ mod tests {
             e.push_iq(0, c);
         }
         e.finish();
-        let (mut calls, mut skipped) = (Vec::new(), Vec::new());
-        for ev in e.drain_events() {
-            match ev {
-                Event::Concluded(k) => calls.push((k.call.clone(), k.record.to_json())),
-                Event::ConvSkipped { code, .. } => skipped.push(code),
-                _ => {}
-            }
-        }
-        (calls, skipped)
+        e
     }
 
     /// A P25 row: its code (NAC / talkgroup), the number it files under, its name.
@@ -2723,6 +2777,23 @@ mod tests {
             [(45351, Some(1), "Townville PW".into()), (45353, Some(2), "Townville Parks".into()), (7, Some(7), "Townville (other)".into())]
         );
         assert_eq!(skipped, ["NAC 4F1 TG 1"]);
+    }
+
+    /// A conventional channel's tape marks a slot on from the block its call opened in, and off
+    /// while no row takes its traffic: what a replay keeps is what the recorder did.
+    #[test]
+    fn a_conventional_tape_marks_what_its_rows_refused() {
+        let slot0 = |rows: Vec<ConvChannel>| {
+            let e = p25_engine(&[(0.3, 0x293, 1), (3.3, 0x293, 2)], rows, 6.0, Talkgroups::default(), true);
+            let tapes = e.take_voice_tapes();
+            assert!(!tapes.is_empty() && tapes.iter().all(|t| t.preroll_s.is_none()), "conventional");
+            tapes.iter().map(|t| t.marks.iter().map(|m| m.slots[0]).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        let marks = slot0(vec![p25_row("293 TG 1", None, "")]);
+        assert!(marks.iter().all(|m| m[0]), "on from the first block: {marks:?}");
+        assert!(marks.iter().flatten().any(|on| !on), "TG 2 refused: {marks:?}");
+        let marks = slot0(vec![p25_row("293", None, "")]);
+        assert!(marks.iter().flatten().all(|&on| on), "nothing refused: {marks:?}");
     }
 
     /// The talkgroup file's Ignore holds for a row with names of its own, and

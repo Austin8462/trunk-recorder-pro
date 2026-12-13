@@ -666,7 +666,7 @@ impl Plugins {
                 archive.result(path, plugin, *outcome, *took_ms);
             }
             let label = match &n {
-                Note::Log { plugin, .. } | Note::State { plugin, .. } | Note::Notice { plugin, .. } | Note::Result { plugin, .. } | Note::Metrics { plugin, .. } => {
+                Note::Log { plugin, .. } | Note::State { plugin, .. } | Note::Notice { plugin, .. } | Note::Result { plugin, .. } | Note::Metrics { plugin, .. } | Note::Alert { plugin, .. } => {
                     plugin.clone()
                 }
             };
@@ -674,15 +674,15 @@ impl Plugins {
             let (id, copy) = super::parse_label(&label);
             let id = id.to_string();
             let tell = |text: &str| if copy == 0 { text.to_string() } else { format!("copy {}: {text}", copy + 1) };
-            // A change of health is an event (not every "ok" of a starting plugin).
-            let health_event = |was: State, r: &Runtime| {
-                if was != r.state && !matches!(was, State::Starting | State::Off) || r.state == State::Error && was != State::Error {
-                    let e = trunk_app::stats::MonitorEvent::PluginHealth { plugin: id.clone(), state: r.state, message: r.message.clone() };
-                    if let Some(v) = monitor.emit(crate::clock::unix_s(), e) {
-                        publish(&hub, ToClient::MonitorEvent(body(v)));
-                    }
+            // An alert is the feed's, by its plugin (a copy's too), not the plugin's card's.
+            if let Note::Alert { system, alert, .. } = &n {
+                let e = trunk_app::stats::MonitorEvent::Alert { plugin: id.clone(), system: system.clone(), alert: alert.clone() };
+                if let Some(v) = monitor.emit(crate::clock::unix_s(), e) {
+                    publish(&hub, ToClient::MonitorEvent(body(v)));
                 }
-            };
+                log(n);
+                return;
+            }
             if !id.is_empty() {
                 let mut rt = runtime.lock().unwrap();
                 let r = rt.entry(id.clone()).or_default();
@@ -701,16 +701,9 @@ impl Plugins {
                             }
                         }
                     }
-                    Note::State { state, message, .. } => {
-                        let was = r.state;
-                        r.set_state(copy, *state, message);
-                        health_event(was, r);
-                    }
-                    Note::Notice { key, state, message, .. } => {
-                        let was = r.state;
-                        r.set_notice(copy, key.as_deref(), *state, message);
-                        health_event(was, r);
-                    }
+                    // (Its health is its problem, `pluginState`: the monitor's list tells its events.)
+                    Note::State { state, message, .. } => r.set_state(copy, *state, message),
+                    Note::Notice { key, state, message, .. } => r.set_notice(copy, key.as_deref(), *state, message),
                     Note::Result { outcome, message, path, .. } => {
                         r.count(*outcome, message);
                         if *outcome == Outcome::Failed {
@@ -718,6 +711,7 @@ impl Plugins {
                         }
                     }
                     Note::Metrics { metrics, .. } => r.set_metrics(copy, metrics.clone()),
+                    Note::Alert { .. } => {}
                 }
                 publish(&hub, ToClient::PluginRuntime { id: id.clone(), runtime: json!(r) });
             }

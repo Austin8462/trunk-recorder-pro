@@ -34,7 +34,9 @@ Tailscale Serve, Funnel and Cloudflare Tunnel reach the recorder on localhost, s
 Tailscale and cloudflared are asked once a minute; a cloudflared started with `--metrics`
 elsewhere isn't found. In Docker the container's own addresses aren't listed: other devices
 use the Docker host's address, at the port it publishes, and the recorder must listen on every
-address inside the container for that to reach it.
+address inside the container for that to reach it. On a computer that runs containers or virtual
+machines, their networks' addresses (Docker's `docker0` and `br-…` bridges and `veth`s, libvirt's,
+VirtualBox's, LXD's, Podman's) aren't listed either: only that computer reaches them.
 
 Then browse to `http://<that machine's address>:8080`. The other interfaces are reachable the
 same way, each at its own port (`:8081`, …), which the firewall must let through too. For a
@@ -139,6 +141,15 @@ its SHA-256, so a lost secret can't be recovered: remove the user and add them a
 user signs out everyone signed in as them (from Setup at once; with `trunk-pro access remove`, at
 the restart). Programs and scripts sign in with a token too; see
 [Signing in](../api/README.md#signing-in) in the API docs.
+
+**Pairing a phone with a QR code.** A new **View** token's banner also shows a QR code, **Scan with an app**:
+an app that pairs this way (TRP Companion on iPhone is one) scans it and gets the recorder's address, the
+token and the user's name, with nothing to type. Pick the **Address** the phone will use: the code offers
+each one other devices reach (**Reachable at**), never `localhost`; when there's none, turn on **Other devices
+too** under Direct connections, or reach it over Tailscale or a tunnel. The code is on screen only as long as
+the secret is (**Done**, or leaving the page, removes it), and an Admin token never gets one. Anyone who
+photographs it has the token, so show it as you would the secret. App builders: the format and how to read it
+are in [Pairing with a QR code](../api/README.md#pairing-with-a-qr-code).
 
 **Without a token.** **None** (the default): everything but the sign-in page needs a token.
 **View** (`anonymous: "listen"`): anyone who reaches the port can look and listen, and needs a

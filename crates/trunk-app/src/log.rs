@@ -208,6 +208,7 @@ impl Format {
                 let (tone, what) = match why {
                     Some(NotRecorded::UnknownTg) => ("", "UNKNOWN TG"),
                     Some(NotRecorded::Ignored) => ("", "IGNORED TG"),
+                    Some(NotRecorded::NotPicked) => ("", "TG NOT PICKED"),
                     Some(NotRecorded::NoSource) => (YEL, "NO SOURCE COVERING FREQ"),
                     Some(NotRecorded::NoRecorder) => (YEL, "NO RECORDER AVAILABLE"),
                     Some(NotRecorded::Encrypted) => (RED, "ENCRYPTED"),
@@ -250,11 +251,13 @@ pub fn line(r: &Record, f: &Format, color: bool) -> String {
             let (tone, what) = match why {
                 NotRecorded::UnknownTg => (YEL, "TG not in Talkgroup File"),
                 NotRecorded::Ignored => (YEL, "TG marked Ignore"),
+                NotRecorded::NotPicked => (YEL, "TG not among the system's Talkgroups"),
                 NotRecorded::Encrypted => (RED, "ENCRYPTED"),
                 NotRecorded::NoSource => (CYN, "no source covering Freq"),
                 NotRecorded::NoRecorder => (YEL, "no recorder available"),
                 NotRecorded::NoFrequency => (YEL, "no channel table for its band"),
                 NotRecorded::NoDecoder => (YEL, "no decoder for its voice"),
+                NotRecorded::DecoderFailed => (RED, "its channel's decoder failed"),
             };
             s.push_str(&format!("{}Not Recording: {what}{rst}", c(tone)));
         }

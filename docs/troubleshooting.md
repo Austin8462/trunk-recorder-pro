@@ -98,8 +98,6 @@ the log says `Not started: <why>`, the first problem found. The reasons:
 | `A conventional channel has no frequency yet.` | Fill it in or remove the row |
 | `Conventional channel(s) outside the bandwidth of every source they may be received on: … MHz — move a center frequency or disable them.` | As it says |
 | `Conventional channel … MHz: …` | Its tone, NAC, colour code or RAN can't be read (`151.5 Hz isn't a standard CTCSS tone — 151.4?`); see [Typing a code](guides/tones.md#typing-a-code) |
-| `Conventional channel … MHz: a bandwidth is 4–20 kHz.` | A channel's **Bandwidth kHz** is outside that range |
-| `<system>: AM low cut is 0–600 Hz.` (also `Squelch open delay is 0–500 ms.`, `Squelch hang is 0–1000 ms.`) | A conventional system's demodulation setting is out of range |
 | `File name format: Unknown token {x}.` (or `<system>'s file name format: …`, `A { has no closing }.`, `"con" is a name Windows reserves.`, `Starts with /…`) | A file name format has a token that isn't one of [the listed ones](configuration/recording.md#file-names), a `{` with no `}`, or a name Windows can't keep or a folder that goes nowhere: the recorder checks what Setup's editor does |
 | `Conventional channel … MHz is listed with different modes …` (or sources, or bandwidths) | Rows sharing a frequency need the same mode, sources and bandwidth |
 | `Conventional channel … MHz is listed twice without a tone …` (or NAC, or code) | Give each row its own code; one may have none |
@@ -120,8 +118,8 @@ Check what the app can see:
 trunk-pro devices
 ```
 
-Setup → Radios lists your dongles too, and says when one is `in use by another program` or the app
-has `no permission to open it`. **Dongle not showing up?** on that tab has the short version of
+Setup → Radios lists your dongles too, and says when one was `in use by another program` the last time the
+app tried to open it, and how long ago (close the other program and press **Start**: trying again clears it). **Dongle not showing up?** on that tab has the short version of
 what follows.
 
 - **Plug it straight into the computer.** Skip hubs and extension cables; if one port fails, try
@@ -170,6 +168,14 @@ USB trouble shows as `Source 0: <error>` (sources counted from 0) in the log and
 `USB: …`, `USB stream timed out`). The app reopens the dongle by itself after 2 seconds, so a
 dongle that was unplugged and plugged back in carries on. If it keeps happening, suspect the cable,
 the hub or the power supply (a Raspberry Pi with a weak supply is a common one).
+
+An RTL-SDR can wedge: it stays plugged in but stops sending samples, and opening it again doesn't
+bring it back. When a dongle's samples stop, its stream is stuck (below) or its USB endpoint keeps
+refusing transfers (`USB transfer error: endpoint stalled`), its USB device is reset
+before it's reopened, as unplugging it and plugging it back in would, and the log says `RTL-SDR …
+stalled: reset its USB device, as if unplugged and plugged back in` (Linux and macOS). A reset that
+doesn't bring samples back isn't tried at every reopen: the next one waits until the dongle has
+sent samples again. A dongle that wedges again and again points at its hub or power supply.
 
 Opening a radio, and searching for one, gives up after a deadline (5 s for an RTL-SDR, HackRF or
 Airspy; 15 s for a bladeRF or SoapySDR device; 30 s for a USRP). A radio whose firmware is stuck says:
@@ -269,7 +275,7 @@ More in [Conventional](guides/conventional.md).
 
 The source's light goes red with `Dropping samples — CPU or USB can't keep up; calls lose audio`,
 the RF page shows **Dropped** above zero, and the event feed says
-`<source>: dropping samples`. `trunk-pro capture` prints how many it dropped too.
+`<source>: Dropping samples …`. `trunk-pro capture` prints how many it dropped too.
 
 The radio delivers samples at a fixed rate and the driver has only a small buffer: if the app
 doesn't collect them in time, they're lost.
@@ -281,7 +287,7 @@ apart:
 |---|---|---|
 | **Queue full** | The source's decoder fell behind, its queue (256 blocks, a few seconds of samples) filled, and blocks were dropped there. | CPU: decoding for this radio |
 | **Driver** | The radio's driver reported them lost: its buffers overflowed because the thread reading the radio ran late, or USB transfers failed. | A busy computer, then USB |
-| **Unreported** | Nobody reported them: they show up as the radio's sample clock falling behind the computer's. | USB, then a busy computer |
+| **Unreported** | Nobody reported them: they show up as the radio's sample clock falling behind the computer's. For a radio over the network (`rtl_tcp`, SpyServer, SoapyRemote), whose samples TCP holds up now and then, only a steady shortfall counts: fewer samples than a crystal allows (0.1 % short), for 90 s running. | USB, then a busy computer; over the network, the server and the link |
 
 **Unreported** is only what the clock shows, not where the samples went. It most often means the
 USB bus, or the computer too busy to collect them in time, but a driver that undercounts its own
@@ -300,7 +306,7 @@ A minute that lost samples is summed up in the log, by kind, with the same figur
 biggest share most likely points at:
 
 ```text
-Source 1: 3000 ms of samples lost in the last minute (3000 ms not reported, found against the clock); decoding kept its thread busy 41 % of the time, its queue was up to 1 % full, blocks waited up to 9 ms — nobody reported them; found as its sample clock fell behind the computer's: often the USB bus (a hub, the cable, the port, other devices on it) or the computer too busy to collect them in time; a driver that undercounts its losses looks the same
+Source 1: 3000 ms of samples lost in the last minute (3000 ms not reported, found against the clock); decoding kept its thread busy 41 % of the time, its queue was up to 1 % full, blocks waited up to 9 ms — nobody reported them; found as its sample clock fell behind the computer's: often the USB bus (a hub, the cable, the port, other devices on it) or the computer too busy to collect them in time; for a radio over the network, its server or the link dropping them; a driver that undercounts its losses looks the same
 ```
 
 Here decoding had plenty of time and its queue stayed nearly empty, so decoding is an unlikely cause.
@@ -333,6 +339,45 @@ Causes, most likely first:
 - **Something else on the computer** hogging it for a moment (a backup, a screen-sharing session).
 - **A radio on another machine** (SoapyRemote) can also lose samples on that machine, before they
   reach this one: look at both. See [A radio on another machine](guides/soapyremote.md#dropped-samples).
+  The next section covers any radio over the network.
+
+### A radio over the network
+
+A radio behind `rtl_tcp`, a SpyServer or SoapyRemote sends its samples over TCP, which holds them up
+now and then (a retransmit, Wi-Fi, a queue in a router or on either computer) and lets them through
+late, all at once. Late isn't lost, so the recorder tells the two apart:
+
+- **Link delay**, under **Dropped** on the RF page (`<source>/lateMs` in the stats, with its history
+  on the source's page): how late its samples came in the last second, against the link at its best.
+  Spikes are the network. A minute in which they came 250 ms late or more (more than one TCP
+  retransmit) is told in the log's summary of the minute, as information:
+
+  ```text
+  Source 1: nothing lost in the last minute, but its samples came up to 640 ms late, the network or its server holding them up (late, not lost)
+  ```
+
+- **Driver**: what the server says it dropped. A SpyServer's are its skipped messages (a gap in their
+  numbering), SoapyRemote's its overflows. `rtl_tcp` says nothing.
+- **Unreported**: samples that never came, nobody saying so. The link may hold samples up, but it
+  can't make a radio slower than its crystal: so every 30 s the recorder takes the least delay of the
+  span, and when that rises by more than a crystal could account for (0.1 %, where a cheap RTL-SDR is
+  off by some tens of ppm) three spans running, the samples are going missing on the way, and the
+  rise is counted. A delay that lasts raises one span, not three, so it isn't counted. Smaller
+  steady losses than 0.1 % look like a crystal and aren't counted.
+
+While samples are going missing so, **Clock vs PC** isn't shown for the radio: its sample clock runs
+slow by the share missing (tens of thousands of ppm for a few percent), which is no crystal's. Its
+delivered rate is short by as much, and from 5 % short the dashboard says its rate is off.
+
+What to look at, when **Unreported** counts for a radio over the network:
+
+- **The link.** The log says what the stream needs as it starts, for example
+  `2.500 MSPS … (80.0 Mbit/s)`. Wi-Fi or a busy 100 Mbit/s link may not carry it. A narrower sample
+  format (a SpyServer's `cu8` instead of `cs16` halves it) or a lower sample rate needs less; if
+  **Unreported** stops, the link was it.
+- **The server.** Its radio's own USB (the causes above apply on that machine), its CPU, and its log:
+  a SpyServer or `rtl_tcp` server that falls behind drops samples without numbering the gap.
+- **Both, as Driver and Unreported together**: some drops the server says, more it doesn't.
 
 **Airspys** drop a buffer (6.5 ms at 10 MS/s) when the thread taking them runs more than ~50 ms
 late. The recorder takes the Airspy's raw samples and turns them into IQ on its own decoding
@@ -348,7 +393,7 @@ themselves. Other USRP messages: `USRP can't run at … MSPS (it offers …); se
 ## Clipping or "Peaks at full scale"
 
 The source's light says `Gain too high · N% clipping` or `Gain too high · peaks at full scale`
-(and the event feed `Samples at full scale`). For the opposite the card suggests `Gain may be low · peaks … dBFS`
+(and the event feed the same, after the source's name). For the opposite the card suggests `Gain may be low · peaks … dBFS`
 without changing its light, and not on a source that carried a call in the last day.
 For the first two, the gain is too high, or there's a strong transmitter nearby. Lower the gain a few dB. On the RF
 page, **Headroom** should stay a few dB above zero. More gain isn't better: past a point it
@@ -386,6 +431,26 @@ trunk-pro plugin run openmhz ~/TrunkRecorderPro/dcfd --limit 3
 ```
 
 See [Plugins](plugins/README.md).
+
+## "reset after a panic"
+
+A bug in the recorder (a decoder reading past the end of its data on some unusual air, say) is a
+*panic*. The recorder catches it, resets the part that panicked and records on. The log (and the
+system's log on its page) says what was reset, and a log line `Panic on thread …` says where in
+the code:
+
+| Message | What happened |
+|---|---|
+| `Channel 851.01250 MHz reset after a panic: …` (a trunked site's voice channel) | Its receiver started afresh; its calls go on, missing a moment. A panic as the channel opens (decoding the moment before the grant) leaves that call not recorded, `decoderFailed` |
+| `Channel 155.47500 MHz reset after a panic: …` (a conventional channel) | The channel closed, its call ended (saved, its end `decoderFailed`). It opens again on the next carrier |
+| `A call's tone detectors reset after a panic: …` | Tones and pages found so far are kept |
+| `Control channel decoding reset after a panic: …` | The site started afresh: its calls ended (`decoderFailed`), and it learns its band plan again |
+| `… left off after 3 panics, till recording starts again: …` | The third panic of the same part (counted over the run: a voice channel's frequency keeps its count as it closes and opens again). A voice or conventional channel stays closed and its calls aren't recorded (`decoderFailed`); a site stays stopped; a call is recorded without tone detection. The Problems list shows **Decoder stopped** until the next Start |
+| `Recording stopped by a panic: …`, then `Recording started again after a panic` | A panic anywhere else stops recording; it starts again by itself within a few seconds. Calls in progress may be lost |
+| `Stopped by a panic again (started again 3 times in 10 minutes)` | It stopped for good: press **Start**, and report it |
+
+Every one of these is a bug: please [report it](#reporting-a-bug), with the `Panic on thread`
+line from the log and, if you can, a capture of the channel.
 
 ## The RAM spool
 

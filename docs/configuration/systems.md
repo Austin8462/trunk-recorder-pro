@@ -41,6 +41,7 @@ a system of its own.)
 | `unitNames` | | empty | object | Which names the system's radios go by. See [Unit names](#unit-names) |
 | `receiveOn` | | `[]` | array | The sources its control channels and voice channels may be received on, by source `id` (`[1, 3]`; see [Id](sources.md#id): it stays the same wherever the source is in `sources` and whatever it is set to). Empty: any source that reaches a channel. An id that isn't one of the sources' leaves it out of a run (the rest records; the log and the dashboard say why, naming the sources there are). See [How channels are shared out](../guides/radios.md#how-channels-are-shared-out) |
 | `keys` | | `""` | string | P25: the encryption keys it decrypts with, a key source's name (desktop app only; not in the interface). See [Encryption keys](#encryption-keys-keys) |
+| `recordTalkgroups` | | every talkgroup | object | Which of its talkgroups it records: every one, only some, or all but some, by number, range or pattern. See [Talkgroups recorded](#talkgroups-recorded-recordtalkgroups) |
 | `recording` | | `{}` | object | This system's own call rules; a rule left out follows the global `recording`. See [recording.md](recording.md#per-system-rules) |
 | `plugins` | | `{}` | object | This system's plugin settings, by plugin id. See [plugins.md](plugins.md#per-system-settings) |
 | `pluginDelays` | | `[]` | array | How long plugins wait for this system's calls (all of them, some talkgroups', some plugins'). See [plugins.md](plugins.md#delays) |
@@ -61,7 +62,7 @@ pattern it doesn't know, a page without its two tones). See [Signals](../guides/
 |-----|---------|------|-------------|
 | `id` | | string | Its id: letters, digits, `_` and `-` (`CSP_FIRE`) |
 | `name` | `""` | string | What people call it ("Station 4 page"); empty: its id |
-| `pattern` | | string | As the call JSON's `tone_patterns`: `two_tone`, `long`, `hi_low`, `pulsed`, `digits`, `morse`, `sequence` or `beep` |
+| `pattern` | | string | As the call JSON's `tone_patterns`: `two_tone`, `long`, `hi_low`, `pulsed`, `digits`, `morse`, `sequence` or `beep` (another, a newer version's, is kept as written; Start says the signal can't be used) |
 | `tonesHz` | `[]` | array | Its tones, Hz, in order (two-tone: A then B) |
 | `digits` | `""` | string | Digit strings: the digits. Morse: the text (`WRV713`, either case) |
 | `knox` | `false` | bool | Digit strings: sent as KNOX tones (DTMF otherwise) |
@@ -277,7 +278,7 @@ when one doesn't match, and why the file's numbers are decimal while Setup shows
 
 | Key | Required | Default | Type | Description |
 |---|:---:|---|---|---|
-| `nac` | | (any) | integer | P25 NAC |
+| `nac` | | (any) | integer | P25 NAC; `$F7E` (3966) or `$F7F` (3967) is any, as the standard reserves them |
 | `wacn` | | (any) | integer | P25 WACN |
 | `sysId` | | (any) | integer | P25 or SmartNet System ID; NXDN Type-C system code |
 | `rfss` | | (any) | integer | P25 RFSS |
@@ -296,7 +297,8 @@ Only the fields a protocol announces are compared:
 - **NXDN Type-C**: `sysId` and `site`, from the site's SITE_INFO, and `ran`. **NXDN Type-D**: `ran`.
 - **EDACS**: `site`.
 - **LTR**: `site` (LTR-Net and Passport; an LTR Standard site names none, so a lock on it is ignored).
-- **TETRA**: `site` (the cell's location area).
+- **TETRA**: `mcc` and `network` (the cell's country and network codes, MCC and MNC), `colorCode`, and `site`
+  (its location area). Setup's **Site lock** offers `mcc`, `network` and `site`.
 - **DMR**: `colorCode`; Tier III and Capacity Max also `network` and `site` (a Capacity Plus,
   Connect Plus or XPT site states neither, so a lock on them is ignored there). Setup's **Site
   lock** offers `network` and `site`: the site's own `colorCode` (or NXDN's `ran`) is a field of
@@ -407,6 +409,28 @@ conventional system has its own, which names the talkgroups its P25, DMR and NXD
 The format and its columns are in
 [Talkgroups and units](../guides/talkgroups-and-units.md#format). Changes apply at once, even
 while recording.
+
+## Talkgroups recorded (`recordTalkgroups`)
+
+Which of a trunked system's talkgroups it records, without a talkgroup file row for each. The
+same setting, and the same entries, as a plugin's per-system **Talkgroups**. This one skips the
+dynamic talkgroups 20000 and up and records the rest, unlisted ones included:
+
+```json
+"recordTalkgroups": { "talkgroupMode": "allBut", "talkgroupDeny": ["2????"] }
+```
+
+| Key | Required | Default | Type | Description |
+|---|:---:|---|---|---|
+| `talkgroupMode` | | `"all"` | string | `"all"`: every talkgroup. `"only"`: those in `talkgroupAllow`, less any in `talkgroupDeny`. `"allBut"`: all but those in `talkgroupDeny` |
+| `talkgroupAllow` | for `"only"` | `[]` | array | Numbers (`101`), ranges (`"1000-1099"`) or patterns (`"507*"`, `"2????"`: `?` one digit, `*` any). Numbers may be written as numbers |
+| `talkgroupDeny` | | `[]` | array | The same kinds of entry |
+
+A list its mode doesn't use is kept, unused. A talkgroup left out isn't recorded (its call's
+`reason` is `notPicked`), unless it's patched with one that's recorded. Talkgroups the file marks
+**Ignore** stay ignored, and `recordUnknown` still decides talkgroups that aren't in the file.
+Unit-to-unit calls aren't picked by talkgroup. An entry that isn't a talkgroup, or `"only"` with
+nothing listed, stops Start with what to change. Read at Start.
 
 ## Unit names
 

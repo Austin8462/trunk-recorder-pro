@@ -6,16 +6,17 @@
 // card in Setup), by an id the call JSON and plugins use.
 
 import { useState } from "react";
-import { mayEdit, radioQuery, systemNamed, usePolled, useSelect, type AppState, type SystemRef } from "../controller.ts";
+import { callsQuery, mayEdit, radioQuery, systemNamed, usePolled, useSelect, type AppState, type SystemRef } from "../controller.ts";
 import { Card, Choice, Info } from "../charts.tsx";
 import { ago } from "../fmt.ts";
-import type { Conventional, SignalDef, System, ToneRow } from "../protocol.ts";
+import type { CallEntry, Conventional, SignalDef, System, ToneRow } from "../protocol.ts";
 import { PlayButton } from "../PlayButton.tsx";
 import { signalId } from "../rules.ts";
 import { showTodo } from "../Setup.tsx";
-import { addSignal, SignalChips } from "../Signals.tsx";
+import { draftSignal, SignalChips, signalsAnchor } from "../Signals.tsx";
 import { unitIdText } from "../units.ts";
 import { running, type DashSystem } from "./data.ts";
+import { TableWrap } from "../scrollRow.tsx";
 
 const rowKey = (r: ToneRow) => `${r.tg}|${r.pattern}|${r.knox}|${r.digits}|${r.tones.join(",")}`;
 
@@ -30,13 +31,19 @@ export const rowSignal = (r: ToneRow): SignalDef => ({
   talkgroups: [String(r.tg)],
 });
 
+/** The saved call filed at `path` (a tones row's `callPath`: the newest kept call it was heard on, as the recorder kept it). None: it's gone since. */
+export async function recordedToneCall(path: string): Promise<CallEntry | null> {
+  const page = await callsQuery({ path, limit: 1 });
+  return page.entries?.[0] ?? null;
+}
+
 type Show = "heard" | "all" | "named";
 
 /** The tones log's table (rows as the recorder sent them). */
 export function ToneTable({ rows, system, at }: { rows: ToneRow[]; system: string; at: SystemRef | null }) {
   const mdc = useSelect((x) => x.mdcUnits[system]);
   return (
-    <div className="table-wrap tall">
+    <TableWrap className="tall">
       <table className="calls">
         <thead>
           <tr>
@@ -77,11 +84,19 @@ export function ToneTable({ rows, system, at }: { rows: ToneRow[]; system: strin
               <td className="small">{ago(x.last)}</td>
               <td className="small">{x.radios.map((u) => u.name || unitIdText(mdc, u.unit)).join(", ") || "—"}</td>
               <td className="nowrap">
-                <PlayButton spec={x} />
+                {/* (No call it was heard on was kept: its tones.) */}
+                <PlayButton spec={x} recorded={x.callPath ? () => recordedToneCall(x.callPath!) : undefined} />
                 {x.signals.length ? (
                   <SignalChips system={system} ids={x.signals} />
                 ) : at !== null ? (
-                  <button className="btn ghost small" title="Make it a signal of this system, on this talkgroup (edit it on the system's card in Setup)" onClick={() => addSignal(at, rowSignal(x))}>
+                  <button
+                    className="btn ghost small"
+                    title="Make it a signal of this system, on this talkgroup: opened in Setup to look over first"
+                    onClick={() => {
+                      draftSignal(at, rowSignal(x));
+                      showTodo(signalsAnchor(at, system));
+                    }}
+                  >
                     Add
                   </button>
                 ) : null}
@@ -90,7 +105,7 @@ export function ToneTable({ rows, system, at }: { rows: ToneRow[]; system: strin
           ))}
         </tbody>
       </table>
-    </div>
+    </TableWrap>
   );
 }
 
@@ -125,7 +140,7 @@ export function Tones({ s, sys, hours }: { s: AppState; sys: DashSystem; hours: 
           )}
           <span className="spacer" />
           {mayEdit() && (
-            <button className="btn ghost small" onClick={() => showTodo(typeof own.at === "number" ? `signals-${sys.name}` : `convsignals-${sys.name}`)}>
+            <button className="btn ghost small" onClick={() => showTodo(signalsAnchor(own.at, sys.name))}>
               Signals in Setup
             </button>
           )}
