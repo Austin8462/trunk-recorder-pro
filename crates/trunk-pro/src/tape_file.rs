@@ -113,21 +113,40 @@ fn slot_hash(slot: usize) -> String {
     short_hash(format!("slot {slot}").as_bytes(), 8)
 }
 
+/// A decoder's fresh outputs: a slot's with a call on it to `out`, the others' kept for one ([`voice::Slots`]).
+fn sort_outs(d: &dyn voice::VoiceDecoder, fresh: Vec<voice::VoiceOut>, slots: &mut voice::Slots<()>, out: &mut Vec<voice::VoiceOut>) {
+    for v in fresh {
+        out.extend(slots.sort(d, v.slot as usize, v.out).map(|((), o)| voice::VoiceOut { slot: v.slot, out: o }));
+    }
+}
+
 /// A voice tape through its decoder, as live: pushed as it was, told what it was when it was.
 fn run_voice(meta: &Value, iq: &[Complex32], freq_hz: u64) -> Result<Results, String> {
-    let VoiceTape { spec, first, block, .. } = VoiceTape::deserialize(&meta["global"]["trp:channel"]).map_err(|e| format!("This tape's trp:channel can't be read: {e}"))?;
+    let VoiceTape { spec, first, block, preroll_s, .. } = VoiceTape::deserialize(&meta["global"]["trp:channel"]).map_err(|e| format!("This tape's trp:channel can't be read: {e}"))?;
     let marks = meta["annotations"].as_array().ok_or("No annotations")?.iter().filter_map(|a| TapeMark::deserialize(a).ok()).collect::<Vec<_>>();
     let mut d = voice::build(&spec);
     let mut out = Vec::new();
     let (mut pos, mut m) = (0, 0);
-    // The slots a call was on: the others' outputs went to none.
-    let mut on = [true; voice::SLOTS];
+    // The slots whose outputs went to a call ([`TapeMark::slots`]). A trunked slot's outputs
+    // before its call came are kept, a pre-roll's worth, and the call takes them, as the
+    // recorder's do; a conventional channel keeps none.
+    let mut slots = voice::Slots::new(preroll_s.map_or(0, |p| (p * spec.rate) as u64));
+    slots.calls = [Some(()); voice::SLOTS];
     while pos < iq.len() {
         while marks.get(m).is_some_and(|x| x.sample as usize <= pos) {
             d.set_params(&marks[m].params);
-            on = marks[m].slots;
-            // (Which talkgroup doesn't matter to a decoder alone: only whether a call is on the slot.)
-            d.listen(on.map(|on| on.then_some(0)));
+            for s in 0..voice::SLOTS {
+                match (marks[m].slots[s], slots.calls[s]) {
+                    (true, None) => out.extend(slots.put(s, (), None).map(|o| voice::VoiceOut { slot: s as u8, out: o })),
+                    (false, _) => slots.calls[s] = None,
+                    (true, Some(())) => {}
+                }
+            }
+            // (Which talkgroup doesn't matter to a decoder alone: only whether a call is on the
+            // slot. A conventional channel's decoder isn't told.)
+            if preroll_s.is_some() {
+                d.listen(slots.calls.map(|c| c.map(|()| 0)));
+            }
             d.set_squelch(marks[m].squelch);
             m += 1;
         }
@@ -138,12 +157,14 @@ fn run_voice(meta: &Value, iq: &[Complex32], freq_hz: u64) -> Result<Results, St
         }
         let mut fresh = Vec::new();
         d.push(&iq[pos..pos + n], &mut fresh);
-        out.extend(fresh.into_iter().filter(|v| on[v.slot as usize % voice::SLOTS]));
+        // (Its outputs stamped at the block's end, as the engine's are.)
+        slots.advance(n);
+        sort_outs(&*d, fresh, &mut slots, &mut out);
         pos += n;
     }
     let mut fresh = Vec::new();
     d.flush(&mut fresh);
-    out.extend(fresh.into_iter().filter(|v| on[v.slot as usize % voice::SLOTS]));
+    sort_outs(&*d, fresh, &mut slots, &mut out);
     let mut frames: BTreeMap<usize, Vec<_>> = BTreeMap::new();
     let mut audio: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
     for v in out {
@@ -240,7 +261,7 @@ mod tests {
 
     #[test]
     fn a_decoders_settings_read_back_the_same() {
-        let spec = VoiceSpec { kind: VoiceKind::Tdma, rate: 37500.0, t0: 1.5, seed: 77, vocoder: Profile::Enhanced, bank: BankConfig { soft: false, ..Default::default() }, squelch: 0.25, subaudible: true, analog: AnalogTuning { data_mute: true, ..Default::default() }, audio: false, ignore_hz: vec![(1.0, 2.0)], keys: None, taps: Default::default(), acelp: None };
+        let spec = VoiceSpec { kind: VoiceKind::Tdma, rate: 37500.0, t0: 1.5, seed: 77, vocoder: Profile::Enhanced, bank: BankConfig { soft: false, ..Default::default() }, squelch: 0.25, subaudible: true, analog: AnalogTuning { data_mute: true, ..Default::default() }, audio: false, conventional: false, ignore_hz: vec![(1.0, 2.0)], keys: None, taps: Default::default(), acelp: None };
         let v = serde_json::to_value(&spec).unwrap();
         let back = VoiceSpec::deserialize(&v).unwrap();
         assert_eq!(format!("{spec:?}"), format!("{back:?}"));

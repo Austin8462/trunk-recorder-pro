@@ -7,7 +7,7 @@ import { can, mayEdit, pluginOn, radioQuery, setSystemEnabled, statsSince, setVi
 import { Card, Fig, Figs, HeatStrip, LiveSpark, Light, Meter, Sparkline, Stat, SystemTag, Trend } from "../charts.tsx";
 import { bytes, compact, hmm, num, pct } from "../fmt.ts";
 import type { FreqRow, RadioSummary } from "../protocol.ts";
-import { change, connections, connectionsSummary, goTo, rateOver, dashSystems, K, KIND_LABEL, METER_ZONES, pluginHealth, platformHealth, scoped, recentAvg, running, systemOverallHealth, total, useHistory, usualOf, useUsual, val, type DashSystem, type Usual } from "./data.ts";
+import { change, connections, connectionsSummary, goTo, highest, rateOver, dashSystems, K, KIND_LABEL, METER_ZONES, pluginHealth, platformHealth, scoped, recentAvg, running, systemOverallHealth, total, useHistory, usualOf, useUsual, val, type DashSystem, type Usual } from "./data.ts";
 import { SourceCard } from "./Rf.tsx";
 import { EventFeed } from "./Events.tsx";
 import { SiteRows } from "./Systems.tsx";
@@ -20,7 +20,7 @@ function Today({ s }: { s: AppState }) {
   const systems = dashSystems(s);
   // Copies of calls missed for want of a recorder or a source, by system (its sites' and channels').
   const missedKeys = (x: DashSystem) => [...scoped(x.scopes, "calls/why/noRecorder"), ...scoped(x.scopes, "calls/why/noSource")];
-  const h24 = useHistory(["all/calls", "all/audioBytes", "all/airMs", ...systems.flatMap(missedKeys)], "24h", 48);
+  const h24 = useHistory(["all/calls", "all/audioBytes", "all/airMs", "eng/recording", ...systems.flatMap(missedKeys)], "24h", 48);
   // Today (since local midnight) from the history: it spans restarts. This run's own count covers the minute not yet in it.
   const midnight = new Date();
   midnight.setHours(0, 0, 0, 0);
@@ -36,6 +36,8 @@ function Today({ s }: { s: AppState }) {
   const onAir = perS("all/airMs") / 1000;
   const rec = val(s, "eng/recording") ?? 0;
   const recMax = val(s, "eng/recorders") ?? s.config?.recording.maxRecorders ?? 0;
+  // The most recording at once in the last 24 h: each minute's highest, kept across restarts (and now's).
+  const recPeak = Math.max(highest(h24?.["eng/recording"]) ?? 0, rec);
   // Each system's, most first: with several, the stat says which.
   const missedBy = systems
     .map((x) => ({ name: x.name, n: Math.round(missedKeys(x).reduce((a, k) => a + (total(h24?.[k]) ?? 0), 0)) }))
@@ -71,7 +73,15 @@ function Today({ s }: { s: AppState }) {
         }
         level={recMax && rec >= recMax ? "warn" : undefined}
         spark={<Meter value={rec} max={Math.max(1, recMax)} zones={[recMax * 0.75, recMax]} label="recorders in use" />}
-        sub={<Figs inline items={[{ k: "Channels open", v: val(s, "eng/channels") ?? 0 }]} />}
+        sub={
+          <Figs
+            inline
+            items={[
+              { k: "Channels open", v: val(s, "eng/channels") ?? 0 },
+              { k: "Peak, 24 h", v: recPeak, title: "Most calls recorded at once in the last 24 hours" },
+            ]}
+          />
+        }
       />
       <Stat
         label="Missed, 24 h"
@@ -97,7 +107,7 @@ function SystemCard({ s, x, usuals, summary, freqs }: { s: AppState; x: DashSyst
   const h = systemOverallHealth(s, x);
   // Its (first) site's control channel; with several, each in a row of its own too.
   const site = x.sites[0];
-  const cc = (k: string) => (site ? K.cc(site, k) : K.sys(x.name, `cc/${k}`));
+  const cc = (k: string) => (site ? K.cc(site, k) : K.sys(x, `cc/${k}`));
   const st = site?.status;
   const usual = usuals[cc("good")] ?? null;
   const several = x.sites.length > 1;
@@ -105,16 +115,16 @@ function SystemCard({ s, x, usuals, summary, freqs }: { s: AppState; x: DashSyst
   const good = recentAvg(cc("good"), 60) ?? 0;
   const bad = recentAvg(cc("bad"), 60) ?? 0;
   const decoded = good + bad > 0 ? (100 * good) / (good + bad) : null;
-  const callsMin = (recentAvg(K.sys(x.name, "calls"), 600) ?? 0) * 60;
+  const callsMin = (recentAvg(K.sys(x, "calls"), 600) ?? 0) * 60;
   const onAir = s.calls.filter((c) => c.systemName === x.name);
   const tgs = [...new Map(onAir.map((c) => [c.talkgroup, c])).values()].slice(0, 4);
   const lost = voiceBadPct(x.scopes);
   const snr = val(s, cc("snr"));
   // Not recording: the last day from the history instead.
-  const day = useHistory([cc("good"), K.sys(x.name, "calls")], "24h", 48);
+  const day = useHistory([cc("good"), K.sys(x, "calls")], "24h", 48);
   const live = running(s);
   const dayRate = usualOf(day?.[cc("good")]);
-  const dayCalls = total(day?.[K.sys(x.name, "calls")]);
+  const dayCalls = total(day?.[K.sys(x, "calls")]);
   // A conventional system: its calls this run, and its channels (open: a signal on them now).
   const channels = x.kind === "conventional" ? (s.config?.conventional.find((v) => v.shortName === x.name)?.channels.filter((ch) => ch.enabled).length ?? 0) : 0;
   return (
@@ -131,10 +141,10 @@ function SystemCard({ s, x, usuals, summary, freqs }: { s: AppState; x: DashSyst
         <>
           <span className="badge-kind">{st?.modulation ? `${KIND_LABEL[x.kind]} · ${st.modulation}` : KIND_LABEL[x.kind]}</span>
           {/* (The desktop recorder takes the switch at once; the browser build at the next Start.) */}
-          {live && mayEdit() && !web && (
+          {live && mayEdit() && !web && x.id !== undefined && (
             <button
               className="btn ghost small"
-              onClick={() => setSystemEnabled(x.name, !x.enabled)}
+              onClick={() => setSystemEnabled(x.id!, !x.enabled)}
               title={x.enabled ? "Stop recording this system alone: the others record on (its radios stay open; Release one on the RF page to free it)" : "Record this system again"}
             >
               {x.enabled ? "Stop" : "Start"}
@@ -185,7 +195,7 @@ function SystemCard({ s, x, usuals, summary, freqs }: { s: AppState; x: DashSyst
           <Stat
             label={`Calls ${sinceLabel(s).toLowerCase()}`}
             value={x.status ? compact(callsCounted(s, x.status)) : "—"}
-            spark={<LiveSpark k={K.sys(x.name, "calls")} mul={60} lo={0} title="Calls a minute, 10 min" />}
+            spark={<LiveSpark k={K.sys(x, "calls")} mul={60} lo={0} title="Calls a minute, 10 min" />}
             sub={<Figs inline items={[{ k: "24 h", v: dayCalls === null ? "—" : compact(dayCalls) }, { k: "Channels", v: channels }, !!x.status?.conventionalOpen && { k: "Open", v: x.status.conventionalOpen, title: "A signal on them now" }]} />}
           />
         </div>

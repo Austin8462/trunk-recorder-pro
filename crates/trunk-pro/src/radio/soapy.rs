@@ -6,6 +6,7 @@
 //! Windows. Works with SoapySDR 0.7 and 0.8, whose `setupStream` differ.
 //! Samples arrive as CF32 (SoapySDR converts from the device's format).
 
+use trunk_core::dsp::iq16::I16Scale;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_long, c_longlong, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,8 +19,9 @@ use num_complex::Complex32;
 use trunk_app::config::{soapy_driver_is, soapy_pairs};
 use trunk_app::gain::{Reported, ReportedStage};
 
-use super::{cstr, ppm_corrected, Caps, Deadline, DriverInfo, Handed, Rates};
-use crate::sdr::{pump, Block, Control, Gain, Radio, Regained, Retuned, Silence, Sink, Stamps, Tunable};
+use super::{cstr, ppm_corrected, Caps, Deadline, DriverState, FoundRadio, Handed, Rates};
+use trunk_app::protocol::SoapyState;
+use crate::sdr::{pump, Block, Control, Gain, Pooled, Regained, Retuned, Silence, Sink, Stamps, Tunable};
 
 type Dev = *mut c_void;
 type Stream = *mut c_void;
@@ -90,6 +92,8 @@ struct Api {
     /// What the open device says it is (its hardware key, "R820T"; its info, often a serial).
     hardware_key: Option<unsafe extern "C" fn(Dev) -> *mut c_char>,
     hardware_info: Option<unsafe extern "C" fn(Dev) -> Kwargs>,
+    /// The format it sends, and its full scale ([`cs16_bits`]).
+    native_format: Option<unsafe extern "C" fn(Dev, c_int, usize, *mut f64) -> *mut c_char>,
 }
 
 /// SoapySDRRange.
@@ -111,11 +115,6 @@ fn rates_of(ranges: &[(f64, f64)]) -> Option<Rates> {
     let min = ranges.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
     let max = ranges.iter().map(|r| r.1).fold(0.0, f64::max);
     Some(Rates::Range { min, max })
-}
-
-/// Its key among the radios [`super::known`]: its device arguments, as a source names it.
-pub(super) fn key(args: &str) -> String {
-    format!("soapy:{}", args.trim())
 }
 
 // SAFETY: plain C entry points; each device is used from one thread.
@@ -185,6 +184,7 @@ fn api() -> Result<&'static Api, String> {
                 write_setting: f!("SoapySDRDevice_writeSetting"),
                 hardware_key: opt!("SoapySDRDevice_getHardwareKey"),
                 hardware_info: opt!("SoapySDRDevice_getHardwareInfo"),
+                native_format: opt!("SoapySDRDevice_getNativeStreamFormat"),
                 _lib: lib,
             })
         }
@@ -200,14 +200,14 @@ fn abi_at_least_08(abi: &str) -> bool {
     major > 0 || minor >= 8
 }
 
-pub fn info() -> DriverInfo {
+pub fn info() -> DriverState {
     match api() {
         Ok(a) => {
             // SAFETY: static strings.
             let (v, abi) = unsafe { (cstr((a.lib_version)()), cstr((a.abi_version)())) };
-            DriverInfo { loaded: true, detail: format!("SoapySDR {v} (ABI {abi})") }
+            DriverState { available: true, detail: format!("SoapySDR {v} (ABI {abi})"), searched: false }
         }
-        Err(e) => DriverInfo { loaded: false, detail: format!("SoapySDR {e}") },
+        Err(e) => DriverState { available: false, detail: format!("SoapySDR {e}"), searched: false },
     }
 }
 
@@ -253,23 +253,7 @@ fn check(a: &Api, what: &str, r: c_int) -> Result<(), String> {
 }
 
 /// An installed module (one per device family) and what it registered.
-#[derive(Clone, Debug)]
-pub struct Module {
-    /// "rtlsdr" from ".../librtlsdrSupport.so".
-    pub name: String,
-    pub path: String,
-    pub version: String,
-    /// Drivers it registered ("driver=…" in device arguments).
-    pub drivers: Vec<String>,
-    /// Why it didn't load (missing vendor library, built for another ABI …).
-    pub error: String,
-}
-
-impl Module {
-    fn json(&self) -> serde_json::Value {
-        serde_json::json!({ "name": self.name, "path": self.path, "version": self.version, "drivers": self.drivers, "error": self.error })
-    }
-}
+pub use trunk_app::protocol::SoapyModule as Module;
 
 fn module_name(path: &str) -> String {
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -328,16 +312,16 @@ pub fn search_paths() -> Vec<String> {
     a.list_search_paths.map(|f| unsafe { strings(a, f) }).unwrap_or_default()
 }
 
-/// Devices the loaded modules can see: [{args, label, driver}]. A real
+/// Devices the loaded modules can see, by the device arguments that open them again. A real
 /// search (USB, network): some modules take seconds, so it runs only when asked.
 /// With SoapyRemote's module, that's every SoapyRemote server it finds too.
-pub fn find() -> Result<Vec<serde_json::Value>, String> {
+pub fn find() -> Result<Vec<FoundRadio>, String> {
     enumerate("")
 }
 
 /// The radios a SoapyRemote server (`host:port`) offers, asked now ([`super::soapyremote`]); why
 /// they can't be listed, SoapyRemote's client module missing here among them.
-pub fn find_remote(server: &str) -> Result<Vec<serde_json::Value>, String> {
+pub fn find_remote(server: &str) -> Result<Vec<FoundRadio>, String> {
     if modules().is_some_and(|m| !m.iter().any(|m| m.error.is_empty() && m.drivers.iter().any(|d| d == "remote"))) {
         return Err(format!("SoapyRemote's client module isn't installed here ({REMOTE_MODULE})"));
     }
@@ -348,7 +332,7 @@ pub fn find_remote(server: &str) -> Result<Vec<serde_json::Value>, String> {
 pub const REMOTE_MODULE: &str = "Debian and Ubuntu: soapysdr0.8-module-remote; macOS: brew install soapyremote";
 
 /// The devices SoapySDR finds for `args` ("" any), each with the arguments that open it again.
-fn enumerate(args: &str) -> Result<Vec<serde_json::Value>, String> {
+fn enumerate(args: &str) -> Result<Vec<FoundRadio>, String> {
     let a = api()?;
     modules();
     let args = CString::new(args).map_err(|e| e.to_string())?;
@@ -369,11 +353,7 @@ fn enumerate(args: &str) -> Result<Vec<serde_json::Value>, String> {
         // SAFETY: n kwargs.
         let kv = unsafe { kwargs(&*list.add(i)) };
         let (args, label, driver) = found_args(&kv);
-        let mut j = serde_json::json!({ "args": args, "label": label, "driver": driver });
-        if let Some(c) = super::known(&key(&args)) {
-            c.add_to(&mut j);
-        }
-        out.push(j);
+        out.push(FoundRadio { kind: "soapy".into(), by: trunk_app::config::Device::Args, caps: super::known("soapy", &args), id: args, label, driver: Some(driver), ..Default::default() });
     }
     // SAFETY: the list enumerate returned.
     unsafe { (a.kwargs_list_clear)(list, n) };
@@ -411,26 +391,20 @@ fn found_args(kv: &[(String, String)]) -> (String, String, String) {
     (args, label, driver)
 }
 
-/// For the interface: `{available, detail, modules, searchPaths, devices, servers}`
-/// (`devices` null until searched, unless SoapyRemote servers found on the network offer some:
-/// [`super::soapyremote`]).
-pub fn json(search: bool) -> serde_json::Value {
-    let i = info();
-    let mut j = i.json();
-    j["servers"] = serde_json::json!(super::soapyremote::servers());
-    if !i.loaded {
-        j["devices"] = serde_json::Value::Null;
-        return j;
+/// SoapySDR's state, and the devices found: searched for with `search` (else none), and those the
+/// SoapyRemote servers found on the network offer ([`super::soapyremote`]), each once.
+pub fn found(search: bool) -> (Vec<FoundRadio>, SoapyState) {
+    let mut state = SoapyState { driver: info(), servers: super::soapyremote::servers(), ..Default::default() };
+    if !state.driver.available {
+        return (vec![], state);
     }
-    match modules() {
-        Some(m) => j["modules"] = m.iter().map(Module::json).collect(),
-        None => j["modules"] = serde_json::Value::Null,
-    }
-    j["searchPaths"] = serde_json::json!(search_paths());
-    let announced = super::soapyremote::devices();
+    state.driver.searched = search;
+    state.modules = modules();
+    state.search_paths = search_paths();
+    let announced = super::soapyremote::found();
     let found = if search {
         find().unwrap_or_else(|e| {
-            j["detail"] = serde_json::json!(e);
+            state.driver.detail = e;
             vec![]
         })
     } else {
@@ -438,9 +412,7 @@ pub fn json(search: bool) -> serde_json::Value {
     };
     // (A server SoapyRemote's search finds is often one found announced as well: once.)
     let mut seen = std::collections::HashSet::new();
-    let devices: Vec<_> = found.into_iter().chain(announced).filter(|d| seen.insert(d["args"].as_str().unwrap_or("").to_lowercase())).collect();
-    j["devices"] = if search || !devices.is_empty() { serde_json::Value::Array(devices) } else { serde_json::Value::Null };
-    j
+    (found.into_iter().chain(announced).filter(|d| seen.insert(d.id.to_lowercase())).collect(), state)
 }
 
 #[derive(Clone, Debug)]
@@ -657,7 +629,7 @@ impl Device {
 /// elements, either one without the other (a module may list its elements and no rates, or the rates and
 /// no elements: the gain tuner needs the elements, the list of radios the rates); none: it said neither.
 fn caps_of(rates: Option<Rates>, elements: Vec<ReportedStage>) -> Option<Caps> {
-    (rates.is_some() || !elements.is_empty()).then(|| Caps { model: String::new(), rates, gains: Reported { elements, ..Default::default() } })
+    (rates.is_some() || !elements.is_empty()).then(|| Caps { model: String::new(), rates, gains: Reported { elements, ..Default::default() }, ..Default::default() })
 }
 
 fn stream_once(cfg: &SoapyConfig, sink: &mut Sink, stop: &AtomicBool, ctl: Option<&Control>) -> Result<(), String> {
@@ -685,12 +657,14 @@ fn stream_once(cfg: &SoapyConfig, sink: &mut Sink, stop: &AtomicBool, ctl: Optio
     d.ppm = cfg.ppm;
     let (serial, model) = d.identity(&cfg.args);
     sink.opened(serial, model);
+    // (By its arguments, as what it said is remembered: as a list names it when picked from there.)
+    sink.holds("soapy", &cfg.args);
     // SAFETY: SoapySDR C API calls on the device and stream `d` owns.
     unsafe {
         // What it runs at, for the list of radios and the refusal; its gain elements, for the gain tuner.
         let rates = d.rates();
         if let Some(caps) = caps_of(rates.clone(), d.elements()) {
-            super::remember(&key(&cfg.args), caps);
+            super::remember("soapy", &cfg.args, caps);
         }
         check(a, "sample rate", (a.set_sample_rate)(d.dev, RX, 0, cfg.rate_hz))?;
         let actual = (a.get_sample_rate)(d.dev, RX, 0);
@@ -724,12 +698,18 @@ fn stream_once(cfg: &SoapyConfig, sink: &mut Sink, stop: &AtomicBool, ctl: Optio
             sink.gained(sink.asked.and_then(|g| d.gain_set(g)));
         }
 
+        // As the device sends them when that's 16-bit, else float.
+        let scale = a.native_format.and_then(|f| {
+            let mut full = 0.0;
+            cs16_scale(&owned(a, f(d.dev, RX, 0, &mut full)), full)
+        });
+        let format = if scale.is_some() { c"CS16" } else { c"CF32" };
         let chan = [0usize];
         d.stream = match a.setup_stream {
-            SetupStream::V08(f) => f(d.dev, RX, c"CF32".as_ptr(), chan.as_ptr(), 1, std::ptr::null()),
+            SetupStream::V08(f) => f(d.dev, RX, format.as_ptr(), chan.as_ptr(), 1, std::ptr::null()),
             SetupStream::V07(f) => {
                 let mut s: Stream = std::ptr::null_mut();
-                check(a, "stream", f(d.dev, &mut s, RX, c"CF32".as_ptr(), chan.as_ptr(), 1, std::ptr::null()))?;
+                check(a, "stream", f(d.dev, &mut s, RX, format.as_ptr(), chan.as_ptr(), 1, std::ptr::null()))?;
                 s
             }
         };
@@ -742,18 +722,56 @@ fn stream_once(cfg: &SoapyConfig, sink: &mut Sink, stop: &AtomicBool, ctl: Optio
         check(a, "start", (a.activate)(d.dev, d.stream, 0, 0, 0))?;
         d.active = true;
 
+        log::info!("SoapySDR {}: {}", cfg.args, scale.map_or("float samples (CF32)".to_string(), |s| format!("{}-bit samples (CS16), as it sends them", s.held())));
         let (dev, stream) = (d.dev, d.stream);
-        let read = |buf: &mut [Complex32], flags: &mut c_int, t: &mut c_longlong| {
-            let ptrs = [buf.as_mut_ptr() as *mut c_void];
-            (a.read_stream)(dev, stream, ptrs.as_ptr(), buf.len(), flags, t, 1_000_000)
-        };
-        stream_blocks(&mut d, cfg, per, mtu, sink, stop, ctl, Instant::now, read, |e| check(a, "receive", e))
+        let failed = |e| check(a, "receive", e);
+        match scale {
+            Some(scale) => stream_blocks(&mut d, cfg, per, mtu, sink, stop, ctl, Instant::now, reader(a, dev, stream), |iq| Block::I16 { iq, scale }, failed),
+            None => stream_blocks(&mut d, cfg, per, mtu, sink, stop, ctl, Instant::now, reader(a, dev, stream), Block::Iq, failed),
+        }
+    }
+}
+
+/// How a device's 16-bit samples are read, when its native format is CS16 and its full scale
+/// 2^(bits−1) (a bladeRF's 2048: 12 bits): those are streamed as they are ([`Block::I16`]), not
+/// made float by SoapySDR.
+fn cs16_scale(format: &str, full_scale: f64) -> Option<I16Scale> {
+    let bits = full_scale.log2() + 1.0;
+    (format == "CS16" && bits.fract() == 0.0).then(|| I16Scale::bits(bits as u32)).flatten()
+}
+
+/// What a stream is read as: float I/Q, or 16-bit I/Q (two values a sample).
+trait Sample: Copy + Default {
+    const VALUES: usize;
+    fn buffer(sink: &Sink, n: usize) -> Pooled<Self>;
+}
+
+impl Sample for Complex32 {
+    const VALUES: usize = 1;
+    fn buffer(sink: &Sink, n: usize) -> Pooled<Self> {
+        sink.iq_buffer(n)
+    }
+}
+
+impl Sample for i16 {
+    const VALUES: usize = 2;
+    fn buffer(sink: &Sink, n: usize) -> Pooled<Self> {
+        sink.i16_buffer(n)
+    }
+}
+
+/// SoapySDR's readStream into a buffer of `S`: the samples read, or an error code.
+fn reader<S: Sample>(a: &Api, dev: Dev, stream: Stream) -> impl FnMut(&mut [S], &mut c_int, &mut c_longlong) -> c_int + '_ {
+    move |buf, flags, t| {
+        let ptrs = [buf.as_mut_ptr() as *mut c_void];
+        // SAFETY: an open, started stream, read into a buffer of buf.len() / S::VALUES samples.
+        unsafe { (a.read_stream)(dev, stream, ptrs.as_ptr(), buf.len() / S::VALUES, flags, t, 1_000_000) }
     }
 }
 
 /// An open, started stream's reads into `sink`, in blocks of `per` samples, until `stop`, the receiver
 /// going, or an error. `read` is SoapySDR's readStream (samples read, or an error code), `now` the clock,
-/// `failed` an error code as an error.
+/// `block` a buffer read as the block sent, `failed` an error code as an error.
 ///
 /// A read of 0 is nothing yet, not success: SoapyRemote's server starts sending at `setupStream`, before
 /// the stream is activated, so a remote Airspy's first reads are a backlog of empty packets. Those are
@@ -762,7 +780,7 @@ fn stream_once(cfg: &SoapyConfig, sink: &mut Sink, stop: &AtomicBool, ctl: Optio
 /// [`crate::sdr::run_with`] opened it again, which made a new backlog: about 8 reopens a second and no
 /// samples.
 #[allow(clippy::too_many_arguments)]
-fn stream_blocks<T: Tunable>(
+fn stream_blocks<T: Tunable, S: Sample>(
     d: &mut T,
     cfg: &SoapyConfig,
     per: usize,
@@ -771,7 +789,8 @@ fn stream_blocks<T: Tunable>(
     stop: &AtomicBool,
     ctl: Option<&Control>,
     now: impl Fn() -> Instant,
-    mut read: impl FnMut(&mut [Complex32], &mut c_int, &mut c_longlong) -> c_int,
+    mut read: impl FnMut(&mut [S], &mut c_int, &mut c_longlong) -> c_int,
+    block: impl Fn(Pooled<S>) -> Block,
     failed: impl Fn(c_int) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut stamps = Stamps::new(cfg.rate_hz);
@@ -779,12 +798,12 @@ fn stream_blocks<T: Tunable>(
     // (Whether an empty read was said.)
     let mut said_empty = false;
     pump(sink, stop, ctl, Silence::since(Silence::SLOW, now()), d, |d, c, sink| c.apply(d, cfg.center_hz, sink), |_, sink, silence, _| {
-        let mut buf = sink.iq_buffer(per);
-        buf.vec().resize(per, Complex32::default());
+        let mut buf = S::buffer(sink, per * S::VALUES);
+        buf.vec().resize(per * S::VALUES, S::default());
         let (mut got, mut dropped) = (0usize, 0u64);
         while got < per {
             let (mut flags, mut t) = (0 as c_int, 0 as c_longlong);
-            let n = read(&mut buf.vec()[got..], &mut flags, &mut t);
+            let n = read(&mut buf.vec()[got * S::VALUES..], &mut flags, &mut t);
             if n > 0 {
                 silence.heard(now());
                 dropped += stamps.read(n as usize, (flags & HAS_TIME != 0).then_some(t));
@@ -816,14 +835,27 @@ fn stream_blocks<T: Tunable>(
         if got == 0 {
             return Ok(true);
         }
-        buf.vec().truncate(got);
-        Ok(sink.send(Block::Iq(buf), dropped, Instant::now()))
+        buf.vec().truncate(got * S::VALUES);
+        Ok(sink.send(block(buf), dropped, Instant::now()))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sdr::Radio;
+
+    /// A device sending 16-bit samples is streamed so, at its full scale's bits; anything else as float.
+    #[test]
+    fn sixteen_bit_when_the_device_sends_that() {
+        assert_eq!(cs16_scale("CS16", 2048.0), Some(I16Scale::BITS12), "a bladeRF");
+        assert_eq!(cs16_scale("CS16", 32768.0), Some(I16Scale::BITS16));
+        assert_eq!(cs16_scale("CS16", 2000.0), None, "not a power of two");
+        assert_eq!(cs16_scale("CS16", 65536.0), None, "more than 16 bits");
+        assert_eq!(cs16_scale("CS8", 128.0), None);
+        assert_eq!(cs16_scale("CF32", 1.0), None);
+        assert_eq!(cs16_scale("", 0.0), None, "it didn't say");
+    }
 
     #[test]
     fn found_radios_open_again() {
@@ -888,7 +920,7 @@ mod tests {
         fn gain_to(&mut self, _: Gain) {}
         fn stream_once(&self, sink: &mut Sink, stop: &Arc<AtomicBool>, ctl: Option<&Control>) -> Result<(), String> {
             self.opens.fetch_add(1, Ordering::Relaxed);
-            stream_blocks(&mut Still, &soapy(1e6), 10_000, 1000, sink, stop, ctl, Instant::now, empties_then_samples(self.empty), failed)
+            stream_blocks(&mut Still, &soapy(1e6), 10_000, 1000, sink, stop, ctl, Instant::now, empties_then_samples(self.empty), Block::Iq, failed)
         }
     }
 
@@ -903,7 +935,7 @@ mod tests {
         let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let radio = Remote { opens: opens.clone(), empty: 500 };
         let s = stop.clone();
-        let t = std::thread::spawn(move || crate::sdr::run_with(0, radio, None, tx, s, None));
+        let t = std::thread::spawn(move || crate::sdr::run_with(0, Default::default(), radio, None, tx, s, None));
         let first = loop {
             match rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(SourceMsg::Samples { block, .. }) => break Ok(block.len()),
@@ -937,7 +969,7 @@ mod tests {
                 clock.set(clock.get() + waits);
                 code
             };
-            let r = stream_blocks(&mut Still, &soapy(1e6), 10_000, 1000, &mut sink, &AtomicBool::new(false), None, || clock.get(), read, failed);
+            let r = stream_blocks(&mut Still, &soapy(1e6), 10_000, 1000, &mut sink, &AtomicBool::new(false), None, || clock.get(), read, Block::Iq, failed);
             let e = r.expect_err(name);
             assert!(e.contains("no samples for 10 s"), "{name}: {e}");
             let waited = clock.get() - t0;
@@ -967,7 +999,7 @@ mod tests {
             }
             buf.len() as c_int
         };
-        let r = stream_blocks(&mut Still, &soapy(1e6), 10_000, 1000, &mut sink, &stop, None, || clock.get(), read, failed);
+        let r = stream_blocks(&mut Still, &soapy(1e6), 10_000, 1000, &mut sink, &stop, None, || clock.get(), read, Block::Iq, failed);
         assert_eq!(r, Ok(()));
         drop(sink);
         assert_eq!(rx.try_iter().count(), 2, "both blocks sent");
@@ -1081,7 +1113,7 @@ mod tests {
         let args = "driver=lime,serial=elements-without-rates";
         let caps = caps_of(None, vec![el("LNA"), el("TIA")]).expect("elements alone are kept");
         assert_eq!(caps.rates, None);
-        super::super::remember(&key(args), caps);
+        super::super::remember("soapy", args, caps);
         let src = source(serde_json::json!({ "args": args, "agc": false, "gainDb": 20 }));
         assert_eq!(super::super::reported_gains(&src).elements, vec![el("LNA"), el("TIA")]);
         assert!(caps_of(Some(Rates::List(vec![2_000_000])), vec![]).is_some_and(|c| c.gains.elements.is_empty()), "rates alone, too");

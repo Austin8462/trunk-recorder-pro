@@ -2,6 +2,51 @@
   "format": 1,
   "interfaces": [
     {
+      "id": "trp-scannerpro",
+      "name": "TRP ScannerPro",
+      "description": "A handheld-scanner style player for phones: live feed, queue, hold, avoid, replay, talkgroup selection and search.",
+      "repository": "https://github.com/MoonFire711/TRP-ScannerPro",
+      "homepage": "https://github.com/MoonFire711/TRP-ScannerPro",
+      "license": "MIT",
+      "tier": "community",
+      "version": "1.0.0",
+      "api": 1,
+      "access": "listen",
+      "tag": "v1.0.0",
+      "commit": "7f473e8313e47b16d274414d765581228d3d668a",
+      "asset": {
+        "url": "https://github.com/MoonFire711/TRP-ScannerPro/releases/download/v1.0.0/trp-scannerpro-1.0.0.zip",
+        "sha256": "3e2037b95a06469317d580d05df6786e9c308ebc061e2eeb09eb7c86f25643c9"
+      },
+      "screenshots": [
+        {
+          "url": "https://github.com/MoonFire711/TRP-ScannerPro/releases/download/v1.0.0/trp-scannerpro-1.0.0-main.png",
+          "sha256": "3ada58e2fec2a2599eec6e9c3269ebb967a39b7ff362049884d37403f4232888",
+          "caption": "Main screen with the glowing orange keys, playing a queued call"
+        },
+        {
+          "url": "https://github.com/MoonFire711/TRP-ScannerPro/releases/download/v1.0.0/trp-scannerpro-1.0.0-select.png",
+          "sha256": "be53cebc246a2764825b91a885086a8dcebe3fa87a8852bd7fea40ce551ccaac",
+          "caption": "Select Talkgroups, with a key for each tag and group"
+        },
+        {
+          "url": "https://github.com/MoonFire711/TRP-ScannerPro/releases/download/v1.0.0/trp-scannerpro-1.0.0-search.png",
+          "sha256": "05dc5b32d0fcf36400f13a9234d71545475d99abe0c0c94b6ccb988dd184f45b",
+          "caption": "Search below the display, with its FILTER and COLUMNS keys"
+        },
+        {
+          "url": "https://github.com/MoonFire711/TRP-ScannerPro/releases/download/v1.0.0/trp-scannerpro-1.0.0-night-mode.png",
+          "sha256": "47086737ae8a3265aa7eca0770016bca31adaf721b470adbaeb33dfa039b1211",
+          "caption": "Night mode: the red-amber backlight (hold HOLD TG)"
+        },
+        {
+          "url": "https://github.com/MoonFire711/TRP-ScannerPro/releases/download/v1.0.0/trp-scannerpro-1.0.0-backlight-off-keys.png",
+          "sha256": "3d8c5cd98894ec33d8487ed57faee6d7aeabf6266b7e0a51fdf52d36c5eddba2",
+          "caption": "Backlight off key style: the same keys with no color"
+        }
+      ]
+    },
+    {
       "id": "trunk-city-2000",
       "name": "Trunk City 2000",
       "description": "An isometric city for each radio system, built from its talkgroups. Every call sends someone out: fire trucks, ambulances, buses, plows. Now and then, a flying saucer comes for a cow.",

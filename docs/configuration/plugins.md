@@ -125,10 +125,15 @@ card:
 | Choice | `talkgroupMode` | Uploads |
 |---|---|---|
 | **Every talkgroup** | `"all"` | Every talkgroup |
-| **Only some** | `"only"` | The talkgroups in **Only these** (`talkgroupAllow`), less any in **Except these** (`talkgroupDeny`) |
-| **All but some** | `"allBut"` | Every talkgroup but those in **Except these** (`talkgroupDeny`) |
+| **Only these** | `"only"` | The talkgroups in its list (`talkgroupAllow`), less any in **Except these** (`talkgroupDeny`) |
+| **All but these** | `"allBut"` | Every talkgroup but those in its list (`talkgroupDeny`) |
 
-**Only some** needs at least one entry in **Only these**: with none, the plugin won't start. A list
+It's the same picker as a system's **Talkgroups recorded**
+([Talkgroups and units](../guides/talkgroups-and-units.md#choosing-what-to-record)): each entry is a
+chip with its talkgroup's name, or how many of the system's talkgroups a range or pattern takes,
+and the system's talkgroups are suggested by number and name as you type.
+
+**Only these** needs at least one entry: with none, the plugin won't start. A list
 the choice doesn't use is kept, hidden, for when it's chosen again. With no
 `talkgroupMode`, the plugin takes every talkgroup, whatever the lists say.
 
@@ -147,8 +152,7 @@ keys, and a key left out picks everything:
 | Key | Required | Default | Type | Description |
 |---|:---:|---|---|---|
 | `plugins` | | every plugin | array | Plugin ids. One copy of a plugin is `id#2`, `id#3`… |
-| `talkgroups` | | every talkgroup | array | Only these talkgroups: numbers, ranges (`"1000-1099"`) and patterns (`"507*"`, `"12?45"`), as strings or numbers ([Choosing talkgroups](#choosing-talkgroups)) |
-| `exceptTalkgroups` | | none | array | Not these, of those `talkgroups` picks: the same kinds of entry. With `talkgroups` left out, the rule is for every talkgroup but these |
+| `talkgroups` | | every talkgroup | object | Which talkgroups, as a system's [`recordTalkgroups`](systems.md#talkgroups-recorded-recordtalkgroups) and a plugin's settings pick them: `talkgroupMode` `all`, `only` (`talkgroupAllow`, less any in `talkgroupDeny`) or `allBut` (`talkgroupDeny`). Entries are numbers, ranges (`"1000-1099"`) and patterns (`"507*"`, `"12?45"`), as strings or numbers ([Choosing talkgroups](#choosing-talkgroups)) |
 | `delayS` | | `0` | number | How long, in seconds (Setup asks in minutes). `0` is no delay, to let something through that a broader rule delays |
 
 ```json
@@ -157,8 +161,8 @@ keys, and a key left out picks everything:
   "systems": [
     { "shortName": "dcfd", "type": "p25", "sites": [{ "controlChannelsHz": [857987500] }],
       "pluginDelays": [
-        { "talkgroups": ["1000-1099"], "delayS": 1800 },
-        { "talkgroups": ["1000-1099"], "plugins": ["rdioscanner"], "delayS": 0 },
+        { "talkgroups": { "talkgroupMode": "only", "talkgroupAllow": ["1000-1099"] }, "delayS": 1800 },
+        { "talkgroups": { "talkgroupMode": "only", "talkgroupAllow": ["1000-1099"] }, "plugins": ["rdioscanner"], "delayS": 0 },
         { "plugins": ["broadcastify"], "delayS": 0 }
       ] }
   ]
@@ -170,8 +174,8 @@ When several rules pick the same call for a plugin:
 1. A rule that **narrows** another replaces it. A rule narrows another when it picks only calls the
    other picks: a system's rule narrows a top-level one, a rule naming talkgroups narrows one that
    doesn't, and a rule naming plugins narrows one for every plugin. (Talkgroups are compared as
-   written: `["1001"]` is inside `["1001", "1002"]`, but not inside `["1000-1099"]`. A rule is
-   inside one with `exceptTalkgroups` only when it excepts those too, so "all but 1001" narrows a
+   written: only `1001` is inside only `1001, 1002`, but not inside only `1000-1099`. A rule is
+   inside one that leaves some out only when it leaves those out too, so "all but 1001" narrows a
    rule for every talkgroup, but "only 1001" and "all but 2000" are compared by length.)
 2. Of the rules left, the **longest** delay wins.
 
@@ -181,14 +185,18 @@ dcfd's talkgroups 1000–1099 after 30 minutes and dcfd's other calls at once (i
 the top-level 2 minutes), and other systems' calls after 2 minutes. Rdio Scanner gets everything at
 once. Every other plugin gets 1000–1099 after 30 minutes.
 
-In the app, each delay's **Talkgroups** is a menu: **Every talkgroup**, **Only** (with a list,
-and another of those to leave out) or **All but** (with the list to leave out). To delay
-everything on dcfd for 30 minutes but its talkgroup 1001, add one delay of 30 for **All but**
+In the app, each delay's talkgroups are picked as a system's recorded talkgroups are: **Every
+talkgroup**, **Only these** (with a list, and another of those to leave out) or **All but these**
+(with the list to leave out), each entry named from the system's talkgroup file. To delay
+everything on dcfd for 30 minutes but its talkgroup 1001, add one delay of 30 for **All but these**
 `1001`:
 
 ```json
-"pluginDelays": [{ "exceptTalkgroups": ["1001"], "delayS": 1800 }]
+"pluginDelays": [{ "talkgroups": { "talkgroupMode": "allBut", "talkgroupDeny": ["1001"] }, "delayS": 1800 }]
 ```
+
+A config with a list that isn't talkgroups, or **Only these** with none listed, is refused, as
+`recordTalkgroups` is.
 
 What a delay holds back, for each plugin it applies to:
 

@@ -28,6 +28,7 @@ macro_rules! serde_by_name {
 
 pub mod alias;
 pub mod ambe;
+pub mod basicop;
 pub mod bits;
 pub mod dmr;
 pub mod dsp;
@@ -39,6 +40,7 @@ pub mod nxdn;
 pub mod position;
 pub mod metrics;
 pub mod p25;
+pub mod panics;
 pub mod smartnet;
 pub mod sitecheck;
 pub mod survey;

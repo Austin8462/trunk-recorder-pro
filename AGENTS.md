@@ -38,11 +38,12 @@ cargo check --release -p trunk-web --target wasm32-unknown-unknown --locked
 [testing.md](docs/developer/testing.md#house-rules), in short: never run `cargo fmt` (the code is hand-formatted);
 docs change in the same pull request; a dashboard feature users rely on gets an assertion; a change that moves
 decoding results says so. [CHANGELOG.md](CHANGELOG.md) has an `## [Unreleased]` section; its contents become
-release notes.
+release notes. A change to what a plugin, an interface or an app is sent or sends also goes in
+[docs/developer/updating.md](docs/developer/updating.md), as what its author must change.
 
 ## Approach
 
-Avoid bolt-on solutions and do not add duplication. sometime it is better to rearchitect an approach. We are looking for holestic solutions
+Avoid bolt-on solutions and do not add duplication. sometime it is better to rearchitect an approach. We are looking for holistic solutions
 and it would be better to use common data objects, and creating abstractions, so always look for where else something similar is 
 being done and see if it makes sense to build a common, shared solution that works for both components.
 
@@ -51,7 +52,8 @@ being done and see if it makes sense to build a common, shared solution that wor
 
 The npm commands run in `web/`.
 
-- `docs/api/protocol.schema.json`: `npm run schema`, from `web/src/protocol.ts`.
+- `docs/api/protocol.schema.json`: `npm run schema`, from `web/src/protocol.ts`, with the config's ranges from `web/src/limits.gen.ts`.
+- `web/src/limits.gen.ts` (the config's number ranges, from `crates/trunk-app/src/limits.rs`, their one home): `TRP_WRITE=1 cargo test -p trunk-app the_webs_limits_are_these`, then `npm run schema`.
 - `web/src/web/pkg/`, `web/dist/`, `web/dist-web/`: `npm run wasm`, `npm run build`, `npm run build:web` (not in git).
 - `docs/img/shots/`: `npm run shots`, a release step.
 - `corpus/expected/`: `target/release/trunk-pro tool corpus run --out /tmp/after --bless next`
