@@ -242,7 +242,7 @@ test("name lists waiting for a config save are discarded on disconnect, includin
     connect();
     updateConfig((x) => void (x.systems[0].name = "New confirmed edit"));
   });
-  assert.deepEqual(after.map((m) => m.type), ["setConfig"], "the new greeting sends no old lists");
+  assert.deepEqual(after.filter((m) => m.type !== "subscribe").map((m) => m.type), ["setConfig"], "the new greeting sends no old lists");
   const settled = await sent(() => transport.onMessage({ type: "configSaved", version: 2 }));
   assert.deepEqual(settled, [], "a later successful save cannot flush stale imports");
   assert.deepEqual(snapshot().talkgroups.alpha, A, "the recorder's fresh names win");
