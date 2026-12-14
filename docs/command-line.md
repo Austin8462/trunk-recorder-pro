@@ -34,6 +34,7 @@ tools. Most people only ever run `trunk-pro` with no arguments and do the rest i
 | [`tool …`](#tool) | Diagnostics: one channel's decode, scans, re-vocoding; [developer tools](developer/tools.md) too |
 | [`update check`](#update-check) | Check stable application releases without installing |
 | [`update plan`](#update-plan) | Inspect stable package checksums and unknowns, without downloading/installing |
+| [`update pilot`](#update-pilot) | Experimental one-shot Linux x86_64 install/recovery on new idle synthetic fixtures |
 | [`update download`](#update-download) | Verify and stage an archive in an explicitly selected directory; no installation |
 | [`plugin …`](#plugin) | Find, install, update, remove and test plugins |
 | [`interface …`](#interface) | Find, install, update and remove interfaces, or add a folder of your own |
@@ -675,6 +676,18 @@ verify staged bytes again. JSON failures remain structured; exit1 means failed
 acquisition/no package,2 means invalid request,130 means catchable cancellation.
 See [Update planning and downloads](developer/update-planning.md) for bounds,
 platform mappings, trust and filesystem/cancellation limitations.
+
+## update pilot
+
+Linux x86_64 only, experimental: `update pilot init|apply|status|recover --root PATH`.
+Enrollment creates a new private idle fixture, not an existing-install migration.
+The local CLI controller verifies a published package, requires positive config/
+SQLite drain, preserves a complete restore point, installs and starts the target,
+checks version/recorder/store health and stops it after the proof. Failed startup/
+health restores matching fixture data before the old binary. Nothing is installed
+through the dashboard. Keep the external feature controller for recovery: an
+official target need not contain these experimental commands. See the exact
+[commands, restrictions and recovery steps](developer/update-planning.md#isolated-linux-installation-pilot).
 
 ## plugin
 

@@ -501,6 +501,38 @@ impl Ctx {
         }
     }
 
+    /// This first installer pilot is deliberately idle-only. Refuse recording,
+    /// survey, plugins and a failed store rather than treating an exit as proof
+    /// that their pending work was saved. Later adapters need their own drain.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn update_pilot_ready(&self) -> Result<(), String> {
+        let l = self.lifecycle.lock().map_err(|_| "lifecycle poisoned")?;
+        if l.recording.is_some() || l.survey.is_some() { return Err("pilot requires an idle recorder".into()); }
+        let c = self.config.lock().map_err(|_| "config poisoned")?;
+        if !c.sources.is_empty() || !c.systems.is_empty() || !c.conventional.is_empty() || !c.plugins.is_empty() {
+            return Err("pilot requires its generated fixture without sources or plugins".into());
+        }
+        drop(c); drop(l);
+        let began = std::time::Instant::now();
+        while self.series.lock().map_err(|_| "history poisoned")?.loading {
+            if began.elapsed() > Duration::from_secs(5) { return Err("pilot history load did not finish".into()); }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let f = self.db.facts();
+        if self.db.is_disabled() || self.db.failure().is_some() || f.writer_stopped || f.batch.is_some() || f.backup.is_some() || f.retention.is_some() {
+            return Err("pilot store is disabled, stopped or has an unresolved persistence error".into());
+        }
+        self.db.flush()
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn drain_update_pilot(&self) -> Result<(), String> {
+        self.update_pilot_ready()?;
+        let mut l = self.lifecycle.lock().map_err(|_| "lifecycle poisoned")?;
+        if l.recording.is_some() || l.survey.is_some() { return Err("recorder started during pilot drain".into()); }
+        l.quitting = true;
+        Ok(())
+    }
+
     /// Stop everything, for good: nothing starts once quitting.
     pub fn quit(&self) {
         let mut l = self.lifecycle.lock().unwrap();

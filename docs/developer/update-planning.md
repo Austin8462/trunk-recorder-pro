@@ -188,3 +188,76 @@ Directory capabilities preserve authority through ambient path replacement, but
 are not a sandbox against the same OS user. No root helper, permission weakening,
 Docker socket, static-host authority or existing installation migration is added.
 Actual Linux apply and Windows/macOS/Docker/browser acceptance remain later gates.
+
+
+## Isolated Linux installation pilot
+
+`trunk-pro update pilot` is an experimental, one-shot Linux x86_64 laboratory,
+not an installer for an existing recorder. Use the feature binary outside the
+managed target to run these commands. Keep that controller binary for recovery:
+current official releases do not include the experimental updater.
+
+```bash
+# Choose a NEW child directory of a private, user-owned parent, and a free port.
+trunk-pro update pilot init --root /absolute/private/parent/pilot --port 48421
+trunk-pro update pilot status --root /absolute/private/parent/pilot
+# The archive must match a fresh canonical release plan and published SHA256SUMS.
+trunk-pro update pilot apply --root /absolute/private/parent/pilot --version 0.7.2 --archive /absolute/staging/trunk-pro-0.7.2-linux-x86_64.tar.gz
+trunk-pro update pilot status --root /absolute/private/parent/pilot
+```
+
+Enrollment creates generated, non-sensitive configuration and a SQLite fixture;
+it never adopts an installation, requests root, runs package scripts or changes
+system services. Anonymous HTTP access is listen-only on loopback; no real login
+credential is created. Sources, surveys, plugins, PostgreSQL, changed configuration,
+external mutable paths, symlinks, hard links and unsupported layouts are refused.
+The first pilot proves idle-recorder persistence, not draining active calls or
+plugins. Data is bounded to 256 MiB/1,024 entries/eight path components; use a
+local filesystem supporting directory fsync and atomic same-filesystem rename.
+The OS account, its primary group and root must be trusted; this pilot does
+not isolate their filesystem mutations. Other writable ancestors are refused.
+The Linux pilot child also refuses outbound connects and Internet datagram/raw
+sockets with a mandatory seccomp filter, preventing normal DNS/mDNS/probes from
+leaving the fixture. The controller alone performs release HTTPS requests. This
+is a fixture network restriction, not a hostile-code sandbox; unsupported kernels
+refuse startup rather than silently dropping the restriction.
+
+The independent CLI controller starts the enrolled recorder, obtains positive
+config/store acknowledgement over a bounded inherited Unix socket pair, and
+waits for its actual child to exit. In this controlled idle fixture, startup
+waits for history loading and suppresses background backfill/monitor/plugin-hold
+producers before the store barrier; normal recorder startup is unchanged. It snapshots the entire data tree, including
+SQLite WAL files, checks the restore point and binds its manifest into versioned
+transaction records. The old binary is retained. It then re-verifies and replaces
+the binary, starts the target, and checks child executable identity/hash, owned
+listener, declared version, API/store readiness and preserved fixture records.
+The target is stopped after the proof; the installed executable, data, recorder
+log, failed data and recovery evidence remain. A successful command is not a
+running deployment, provenance signature, repeated self-update test, dashboard
+install flow, or power-loss certification.
+
+Recovery first refuses a store still held by another recorder; it never stops a
+process from a recorded PID or renames an independently running writer’s data.
+All managed starts/updates go through the one-shot controller; directly launching
+the enrolled executable is outside this experimental workflow.
+
+On startup/migration/health failure the controller restores matching fixture data
+before restarting and checking the old binary. A crashed controller kills its
+child; that child retains the target lease until it exits. Never signal a PID
+from a record or remove a lock to clear contention. Reconcile with the retained
+feature controller:
+
+```bash
+trunk-pro update pilot recover --root /absolute/private/parent/pilot
+```
+
+Corrupt, partial or ambiguous evidence requires manual review; do not delete or
+edit records to force a pass. There is one retained transaction per enrollment;
+retirement/repeated updates are not implemented. Fault tests may select
+`--fail-after drain|backup|switch|health|crash|child-crash` on `apply` in disposable targets.
+`crash` exits 99 immediately after replacement, without Drop; `child-crash`
+exits 99 while the healthy candidate is still running, exercising parent-death
+termination and inherited lease release. Run recovery next.
+Failures before a complete restore point never authorize replacement.
+Other Linux architectures, macOS, Windows, Docker, browser installations and
+existing-install migration need their own adapters and acceptance.

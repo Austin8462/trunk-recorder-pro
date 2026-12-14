@@ -127,6 +127,10 @@ mod update_plan;
 mod update_download;
 mod update_prepare;
 mod update_transaction;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod update_pilot;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod update_pilot_network;
 mod nxdntool;
 mod p25synth;
 mod paths;
@@ -345,6 +349,9 @@ usage:
       Inspect stable package checksums and unknowns. Read-only; no archive download or installation.
   trunk-pro update download [--version VERSION] --output DIR [--json]
       Download and verify into an existing staging directory. Does not unpack, execute or install.
+  trunk-pro update pilot init|apply|status|recover --root PATH …
+      Linux x86_64 only: opt-in, idle synthetic installation/recovery laboratory.
+      Creates a new private target; never adopts an existing install. See developer/update-planning.md.
   trunk-pro --version
 
 Docs: https://github.com/TrunkRecorder/trunk-recorder-pro
@@ -369,6 +376,8 @@ fn main() {
         Some("interface") => interfaces::cli::run(&Args::parse(&argv[1..])),
         Some("update") => {
             let args = Args::parse(&argv[1..]);
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if args.positional.first().is_some_and(|s| s == "pilot") { update_pilot::cli(&args); return; }
             if args.positional.first().is_some_and(|s| ["plan", "download"].contains(&s.as_str())) { update_plan::cli(&args); } else { release_check::cli(&args); }
         }
         Some("access") => access::cli::run(&Args::parse(&argv[1..])),
@@ -1220,12 +1229,20 @@ fn serve(a: &Args) {
     }));
     // Calls held back from plugins by the run before (the archive is told of them, so after on_settle).
     let cfg = ctx.config.lock().unwrap().clone();
-    ctx.plugins.open_hold(&cfg);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let pilot_channel = update_pilot::RecorderChannel::attach(&ctx).unwrap_or_else(|e| fatal(&format!("pilot readiness: {e}")));
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let idle_pilot = pilot_channel.is_some();
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let idle_pilot = false;
+    // An acknowledged pilot has no recording/plugins and admits no background
+    // producers after its store barrier. Normal recorder startup is unchanged.
+    if !idle_pilot { ctx.plugins.open_hold(&cfg); }
     // (The live list comes from the store; with it off, from a walk of the capture folder.)
     if !ctx.db.indexes_calls() {
         runtime::load_recent(ctx.clone());
     }
-    db::backfill::start(ctx.clone());
+    if !idle_pilot { db::backfill::start(ctx.clone()); }
     {
         let c = ctx.config.lock().unwrap();
         let l = &c.log;
@@ -1240,7 +1257,7 @@ fn serve(a: &Args) {
         let dir = if l.dir.is_empty() { config_path.parent().unwrap_or(Path::new(".")).join("logs") } else { config_path.parent().unwrap_or(Path::new(".")).join(&l.dir) };
         log::info!("Log Level: {} · Log to File: {}{} · System log: {}", level.unwrap_or(l.level).name(), l.file, if l.file { format!(" ({})", dir.display()) } else { String::new() }, l.syslog);
     }
-    monitor::start(ctx.clone());
+    if !idle_pilot { monitor::start(ctx.clone()); }
     let auto = a.flag("start") || ctx.config.lock().unwrap().server.auto_start;
     if auto {
         if let Err(e) = ctx.begin_recording() {
@@ -1257,7 +1274,7 @@ fn serve(a: &Args) {
     // SoapyRemote servers announced on the local network: their radios, in Setup's list as they're found.
     let sources = { let weak = Arc::downgrade(&ctx); move || weak.upgrade().map(|c| c.config.lock().unwrap().sources.clone()).unwrap_or_default() };
     let (hub, also) = (ctx.hub.clone(), sources.clone());
-    radio::soapyremote::watch(sources, move || runtime::publish(&hub, trunk_app::protocol::ToClient::Radios { radios: radio::radios_json(false, &also(), false) }));
+    if !idle_pilot { radio::soapyremote::watch(sources, move || runtime::publish(&hub, trunk_app::protocol::ToClient::Radios { radios: radio::radios_json(false, &also(), false) })); }
     let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| fatal(&e.to_string()));
     if let Err(e) = rt.block_on(server::serve(ctx.clone(), listener)) {
         fatal(&format!("web server on {addr}: {e}"));
@@ -1267,6 +1284,10 @@ fn serve(a: &Args) {
     ctx.db.checkpoint();
     if let Err(e) = ctx.db.flush() {
         log::warn!("Call store: {e}");
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(channel) = pilot_channel {
+        channel.finish(&ctx).unwrap_or_else(|e| die(&format!("pilot persistence: {e}")));
     }
     log::info!("Cleaning up & Exiting...");
 }

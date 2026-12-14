@@ -154,6 +154,14 @@ fn execute(a: &crate::Args) -> Plan {
     plan
 }
 
+/// A fresh internal plan for an explicitly requested local pilot target. The
+/// caller still has to authorize enrollment, drain, backup and installation.
+pub(crate) fn for_pilot(version: &semver::Version) -> Plan {
+    let began = Instant::now();
+    assess(Plan::new(env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, crate::clock::unix_s()),
+        Some(version), release_check::observe_for_plan(), &store::get_metadata_response, &|| began.elapsed(), &crate::clock::unix_s)
+}
+
 fn select(rows: &[StableRelease], want: Option<&Version>) -> Result<Option<StableRelease>, Fault> {
     let mut eligible = Vec::new();
     for r in rows {

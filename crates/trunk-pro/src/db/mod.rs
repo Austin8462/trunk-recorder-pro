@@ -1358,3 +1358,23 @@ mod tests {
         gone();
     }
 }
+
+/// Generated non-sensitive pilot data at the real SQLite schema, never an
+/// imported installation. Kept records exercise preservation across versions.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn pilot_fixture(path: &Path, id: &str) -> Result<(), String> {
+    let store = sqlite::open(path)?;
+    let now = crate::clock::unix_s() as i64;
+    let record = trunk_recorder_plugin::CallRecord { short_name: "pilot".into(), talkgroup:123,
+        start_time:now, stop_time:now+1, start_time_ms:now*1000, stop_time_ms:(now+1)*1000,
+        ..Default::default() };
+    let mut row = row::call_row("pilot/fixture", &record, false, true, None, now*1000); row.system_id=1;
+    let failed = store.apply(vec![Change::Systems(vec![(1,"pilot".into(),"p25".into())]),
+        Change::Kept{kind:"pilot".into(),key:"target".into(),value:Some(id.into())}, Change::Call{row,live:true}])?;
+    if !failed.is_empty() || !store.known("pilot/fixture")? { return Err("could not persist generated pilot record".into()); }
+    use std::os::unix::fs::DirBuilderExt;
+    let calls=path.parent().ok_or("no data parent")?.join("calls/pilot");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&calls).map_err(|e|e.to_string())?;
+    trunk_app::files::write_atomic(&calls.join("fixture.json"),serde_json::to_vec(&record).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    Ok(())
+}

@@ -2150,3 +2150,12 @@ greeting. Secrets are 32 random bytes (`trp_` + hex), stored as SHA-256; `create
 | Stores (plugins and interfaces) | `trunk-pro/src/store.rs`, `plugins/store.rs`, `interfaces/` |
 | Plugin protocol and SDK | `trunk-recorder-plugin/src/` |
 | Config in the UI, Trunk Recorder import | `web/src/config.ts`, `web/src/Setup.tsx`; the rules it applies are the recorder's, as WebAssembly: `trunk-web/src/rules.rs` → `web/src/rules.ts` |
+
+
+The experimental Linux x86_64 installation pilot (`trunk-pro/src/update_pilot.rs`)
+is a local one-shot controller for a newly enrolled idle fixture. It consumes the
+shared release planner/preparer and extends `update_transaction.rs` with drain,
+manifest-bound backup, health and data-before-binary recovery states. Its
+inherited socket pair obtains positive config/store acknowledgement from the
+normal runtime; no remote install command or listener is introduced. The normal
+server/recorder remains unprivileged. See [pilot limits and recovery](update-planning.md#isolated-linux-installation-pilot).

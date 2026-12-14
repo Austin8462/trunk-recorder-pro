@@ -194,3 +194,18 @@ trunk-pro tool snr <capture.cu8> --center Hz --rate Hz --freq Hz --kind dmr|p25|
 `perf/gate.py` counts the instructions each stage takes, and CI's `perf` job fails when one is more
 than 2 % above `perf/baseline.json`. How to compare two builds locally and when to update the
 baseline: [CPU cost](README.md#cpu-cost).
+
+
+### Linux installation pilot
+
+`update_pilot` unit tests exercise complete SQLite WAL snapshots, nested-state
+preservation, migration-damaged data/binary restoration and replay, tampered
+restore points, competing recovery writers, unsafe paths/types/modes, size bounds, bounded stale local
+messages, ELF/script refusal and disabled-store acknowledgement. The
+`tests/update_pilot_cli.rs` process tests enroll the real feature executable,
+require positive idle config/SQLite drain, and refuse stale nonces, failed config
+saves, locked stores and changed enrollments. They use no release download and
+are not a version upgrade. Run the locked release workspace suite normally.
+A real verified official-package upgrade plus failure/crash recovery is a separate
+explicit lab acceptance run; record the exact archive/ELF/source/config hashes,
+result and controller revision. Synthetic bytes never count as that acceptance.

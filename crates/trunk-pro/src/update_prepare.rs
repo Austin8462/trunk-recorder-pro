@@ -1,4 +1,4 @@
-//! Internal package preparation for the future installer. No public apply path.
+//! Shared package preparation, consumed by the isolated Linux installer pilot.
 //! Only the executable is extracted; release install scripts are never run.
 #![cfg_attr(not(test), allow(dead_code))]
 

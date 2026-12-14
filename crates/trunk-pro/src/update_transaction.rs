@@ -1,21 +1,24 @@
 //! Internal transaction facts and conservative recovery, not an installer.
-//! The Linux store is exercised only by disposable fixture adapters for now.
+//! The Linux pilot adds persistence/restore-point facts before replacement.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use serde::{Deserialize, Serialize};
 use crate::update_prepare::{Binding, Bytes};
 
 const MAX_RECORD: u64 = 16 << 10;
-const MAX_RECORDS: usize = 8;
+const MAX_RECORDS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum Phase { Prepared, SwitchIntent, Switched, RestoreIntent, Restored }
+pub(crate) enum Phase { Prepared, Drained, BackedUp, SwitchIntent, Switched, Healthy, RestoreIntent, DataRestored, Restored, Recovered }
 impl Phase {
     fn permits(self, next: Self) -> bool {
-        matches!((self, next), (Self::Prepared, Self::SwitchIntent) |
+        matches!((self, next), (Self::Prepared, Self::Drained) | (Self::Drained, Self::BackedUp) |
+            (Self::BackedUp, Self::SwitchIntent) | (Self::Prepared, Self::SwitchIntent) |
             (Self::SwitchIntent, Self::Switched) | (Self::SwitchIntent, Self::RestoreIntent) |
-            (Self::Switched, Self::RestoreIntent) | (Self::RestoreIntent, Self::Restored))
+            (Self::Switched, Self::Healthy) | (Self::Switched, Self::RestoreIntent) |
+            (Self::RestoreIntent, Self::DataRestored) | (Self::DataRestored, Self::Restored) |
+            (Self::RestoreIntent, Self::Restored) | (Self::Restored, Self::Recovered))
     }
 }
 
@@ -24,14 +27,22 @@ impl Phase {
 struct Record {
     schema: u8, sequence: usize, previous: Option<String>,
     binding: Binding, old: Bytes, phase: Phase,
+    target: Option<String>, restore: Option<Bytes>,
 }
 impl Record {
     fn follows(&self, previous: Option<(&Self, &str)>) -> bool {
-        if self.schema != 1 || !self.binding.valid() || !self.old.valid() || self.old == self.binding.executable { return false; }
+        if self.schema != 2 || !self.binding.valid() || !self.old.valid() || self.old == self.binding.executable { return false; }
+        if let Some(target) = &self.target {
+            if target.len()!=32 || !target.bytes().all(|b|b.is_ascii_hexdigit()) ||
+                ![Phase::Prepared,Phase::Drained].contains(&self.phase) && self.restore.is_none() ||
+                previous.is_some_and(|(p,_)|self.phase==Phase::Restored && p.phase!=Phase::DataRestored) { return false; }
+        }
         match previous {
-            None => self.sequence == 0 && self.previous.is_none() && self.phase == Phase::Prepared,
+            None => self.sequence == 0 && self.previous.is_none() && self.phase == Phase::Prepared && self.restore.is_none(),
             Some((p, hash)) => self.sequence == p.sequence + 1 && self.previous.as_deref() == Some(hash) &&
-                self.binding == p.binding && self.old == p.old && p.phase.permits(self.phase),
+                self.binding == p.binding && self.old == p.old && self.target == p.target &&
+                (self.restore == p.restore || p.restore.is_none() && self.restore.as_ref().is_some_and(Bytes::valid) &&
+                    self.phase == Phase::BackedUp && p.phase == Phase::Drained) && p.phase.permits(self.phase),
         }
     }
 }
@@ -45,12 +56,12 @@ fn reconcile(record: &Record, target: Option<&Bytes>, old: Option<&Bytes>, candi
     if old != Some(&record.old) || candidate != Some(&record.binding.executable) { return Recovery::Manual; }
     let was_old = target == Some(&record.old); let is_new = target == Some(&record.binding.executable);
     match record.phase {
-        Phase::Prepared if was_old => Recovery::Ready,
+        Phase::Prepared | Phase::Drained | Phase::BackedUp if was_old => Recovery::Ready,
         Phase::SwitchIntent if was_old => Recovery::Ready,
         Phase::SwitchIntent if is_new => Recovery::FinishSwitch,
-        Phase::Switched if is_new => Recovery::CheckCandidate,
-        Phase::RestoreIntent if is_new => Recovery::FinishRestore,
-        Phase::RestoreIntent | Phase::Restored if was_old => Recovery::Restored,
+        Phase::Switched | Phase::Healthy if is_new => Recovery::CheckCandidate,
+        Phase::RestoreIntent | Phase::DataRestored if is_new => Recovery::FinishRestore,
+        Phase::RestoreIntent | Phase::DataRestored | Phase::Restored | Phase::Recovered if was_old => Recovery::Restored,
         _ => Recovery::Manual,
     }
 }
@@ -114,7 +125,8 @@ pub(crate) mod linux {
         Ok(prepare::digest(&mut &bytes[..], MAX_RECORD).map_err(|_| failed())?.sha256)
     }
     impl Operation {
-        pub(crate) fn begin(root: Dir, prepared: &Prepared) -> Result<Self, Fault> {
+        pub(crate) fn begin(root: Dir, prepared: &Prepared) -> Result<Self, Fault> { Self::bound(root, prepared, None) }
+        pub(crate) fn bound(root: Dir, prepared: &Prepared, target: Option<String>) -> Result<Self, Fault> {
             if !prepared.binding.valid() { return Err(failed()); }
             let lock = lock(&root)?;
             let old = file_bytes(&root, "trunk-pro")?;
@@ -127,7 +139,7 @@ pub(crate) mod linux {
             copy(&dir, "new", &mut prepared.executable().map_err(|_| failed())?, &prepared.binding.executable)?;
             sync(&dir)?;
             if file_bytes(&root, "trunk-pro")? != old { return Err(failed()); }
-            let record = Record { schema: 1, sequence: 0, previous: None, binding: prepared.binding.clone(), old, phase: Phase::Prepared };
+            let record = Record { schema: 2, sequence: 0, previous: None, binding: prepared.binding.clone(), old, phase: Phase::Prepared, target, restore: None };
             let hash = write(&dir, &record)?;
             Ok(Self { root, dir, _lock: lock, record, hash, poisoned: false })
         }
@@ -138,8 +150,9 @@ pub(crate) mod linux {
             let mut names = std::collections::BTreeSet::new();
             for entry in dir.entries().map_err(|_| failed())? {
                 let name = entry.map_err(|_| failed())?.file_name().into_string().map_err(|_| failed())?;
-                if names.len() >= MAX_RECORDS + 2 || !names.insert(name) { return Err(failed()); }
+                if names.len() >= MAX_RECORDS + 3 || !names.insert(name) { return Err(failed()); }
             }
+            names.remove("restore");
             if !names.remove("old") || !names.remove("new") || names.is_empty() || names.len() > MAX_RECORDS { return Err(failed()); }
             let mut last: Option<(Record, String)> = None;
             for sequence in 0..names.len() {
@@ -160,17 +173,53 @@ pub(crate) mod linux {
             if self.poisoned { return Recovery::Manual; }
             reconcile(&self.record, file_bytes(&self.root, "trunk-pro").ok().as_ref(), file_bytes(&self.dir, "old").ok().as_ref(), file_bytes(&self.dir, "new").ok().as_ref())
         }
+        pub(crate) fn binding(&self) -> &Binding { &self.record.binding }
+        pub(crate) fn old(&self) -> &Bytes { &self.record.old }
+        pub(crate) fn target(&self) -> Option<&str> { self.record.target.as_deref() }
+        pub(crate) fn restore(&self) -> Option<&Bytes> { self.record.restore.as_ref() }
+        pub(crate) fn directory(&self) -> &Dir { &self.dir }
+        pub(crate) fn lease_fd(&self) -> std::os::fd::RawFd { use std::os::fd::AsRawFd; self._lock.as_raw_fd() }
+        pub(crate) fn backup_record(&mut self, bytes: Bytes) -> Result<(), Fault> {
+            if self.record.phase != Phase::Drained || !bytes.valid() { return Err(failed()); }
+            self.append(Phase::BackedUp, Some(bytes))
+        }
+        /// Copy, verify and fsync a new inode, then atomically rename it. Never
+        /// mutate a hard link to the retained old/new evidence.
+        pub(crate) fn replace(&self, old: bool) -> Result<(), Fault> {
+            let allowed = if old { [Recovery::FinishRestore, Recovery::Restored].contains(&self.recovery()) }
+                else { self.record.phase == Phase::SwitchIntent && self.recovery() == Recovery::Ready };
+            if !allowed { return Err(failed()); }
+            let expected = if old { &self.record.old } else { &self.record.binding.executable };
+            if self.root.symlink_metadata(".trp-next").is_ok() {
+                if file_bytes(&self.root,".trp-next")? != *expected { return Err(failed()); }
+            } else { copy(&self.root, ".trp-next", &mut prepare::regular(&self.dir, if old { "old" } else { "new" }).map_err(|_| failed())?, expected)?; }
+            use cap_std::fs::PermissionsExt;
+            let file = self.root.open(".trp-next").map_err(|_| failed())?;
+            file.set_permissions(cap_std::fs::Permissions::from_mode(0o700)).and_then(|_| file.sync_all()).map_err(|_| failed())?;
+            sync(&self.root)?;
+            self.root.rename(".trp-next", &self.root, "trunk-pro").map_err(|_| failed())?;
+            sync(&self.root)
+        }
         pub(crate) fn record(&mut self, phase: Phase) -> Result<(), Fault> {
+            self.append(phase, self.record.restore.clone())
+        }
+        fn append(&mut self, phase: Phase, restore: Option<Bytes>) -> Result<(), Fault> {
             let facts = self.recovery();
             let allowed = match phase {
-                Phase::SwitchIntent => facts == Recovery::Ready,
+                Phase::Drained | Phase::BackedUp | Phase::SwitchIntent => facts == Recovery::Ready,
                 Phase::Switched => facts == Recovery::FinishSwitch,
+                Phase::Healthy => facts == Recovery::CheckCandidate && self.record.restore.is_some(),
+                Phase::DataRestored => [Recovery::FinishRestore, Recovery::Restored].contains(&facts),
+                Phase::Recovered => facts == Recovery::Restored,
                 Phase::RestoreIntent => [Recovery::Ready, Recovery::FinishSwitch, Recovery::CheckCandidate].contains(&facts),
                 Phase::Restored => facts == Recovery::Restored,
                 Phase::Prepared => false,
             };
+            let bound = self.record.target.is_some();
+            if bound && ((phase==Phase::SwitchIntent && (self.record.phase!=Phase::BackedUp || restore.is_none())) ||
+                (phase==Phase::BackedUp && restore.is_none()) || (phase==Phase::Restored && self.record.phase!=Phase::DataRestored)) { return Err(failed()); }
             if !allowed || !self.record.phase.permits(phase) { return Err(failed()); }
-            let record = Record { sequence: self.record.sequence + 1, previous: Some(self.hash.clone()), phase, ..self.record.clone() };
+            let record = Record { sequence: self.record.sequence + 1, previous: Some(self.hash.clone()), phase, restore, ..self.record.clone() };
             match write(&self.dir, &record) {
                 Ok(hash) => { self.hash = hash; self.record = record; Ok(()) },
                 Err(error) => { self.poisoned = true; Err(error) },

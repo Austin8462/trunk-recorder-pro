@@ -5,7 +5,10 @@ under `## [<version>]` when the tag `v<version>` is pushed).
 
 ## [Unreleased]
 
-- **Internal updater preparation and recovery foundations:** verified Linux executable preparation and durable operation records now have disposable replacement/interruption tests. No application installation command or dashboard apply action is added.
+- Experimental Linux x86_64 CLI installation pilot for new private idle fixtures:
+  verified package replacement, config/SQLite drain acknowledgement, complete
+  restore points and data-before-binary recovery. Existing installations,
+  recording/plugins, dashboard installation and other platforms remain unsupported.
 
 - **Plan and verify application downloads without installing:** `trunk-pro update plan` checks the selected package against existing `SHA256SUMS`, without requiring every platform package or a release inventory. `update download --output DIR` streams and verifies size/SHA-256 into an explicitly chosen staging directory without overwriting files. It does not unpack, execute, install or restart; publisher identity, installed provenance and compatibility remain unestablished.
 
