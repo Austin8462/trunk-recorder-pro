@@ -5,7 +5,7 @@ under `## [<version>]` when the tag `v<version>` is pushed).
 
 ## [Unreleased]
 
-- **Inspect application update packages without installing:** `trunk-pro update plan` shares stable release discovery, validates published package inventory and reports missing metadata, unsupported platforms and unknown provenance/compatibility. Text and JSON never imply archive verification or installation readiness.
+- **Plan and verify application downloads without installing:** `trunk-pro update plan` checks the selected package against existing `SHA256SUMS`, without requiring every platform package or a release inventory. `update download --output DIR` streams and verifies size/SHA-256 into an explicitly chosen staging directory without overwriting files. It does not unpack, execute, install or restart; publisher identity, installed provenance and compatibility remain unestablished.
 
 - **Application release review:** Platform → Updates shows the shared stable release catalogue and intervening source notes, with complete-scan counts, cached pagination and snapshot-safe review. Notes format Markdown safely, retain their source and offer a long-note preview; the page identifies its current read-only scope. Freshness, failures and manual/automatic check permissions remain explicit. Compatibility and package provenance are not inferred, and no installation is performed.
 

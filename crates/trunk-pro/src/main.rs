@@ -124,6 +124,7 @@ mod mdns;
 mod monitor;
 mod release_check;
 mod update_plan;
+mod update_download;
 mod nxdntool;
 mod p25synth;
 mod paths;
@@ -339,7 +340,9 @@ usage:
       Check the invoked binary’s declared version against stable application releases.
       Read-only: does not install or contact a running recorder.
   trunk-pro update plan [--version VERSION] [--json]
-      Inspect stable package inventory and unknowns. Read-only metadata; no archive download or installation.
+      Inspect stable package checksums and unknowns. Read-only; no archive download or installation.
+  trunk-pro update download [--version VERSION] --output DIR [--json]
+      Download and verify into an existing staging directory. Does not unpack, execute or install.
   trunk-pro --version
 
 Docs: https://github.com/TrunkRecorder/trunk-recorder-pro
@@ -364,7 +367,7 @@ fn main() {
         Some("interface") => interfaces::cli::run(&Args::parse(&argv[1..])),
         Some("update") => {
             let args = Args::parse(&argv[1..]);
-            if args.positional.first().is_some_and(|s| s == "plan") { update_plan::cli(&args); } else { release_check::cli(&args); }
+            if args.positional.first().is_some_and(|s| ["plan", "download"].contains(&s.as_str())) { update_plan::cli(&args); } else { release_check::cli(&args); }
         }
         Some("access") => access::cli::run(&Args::parse(&argv[1..])),
         _ => die(USAGE),

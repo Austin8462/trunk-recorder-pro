@@ -340,8 +340,11 @@ fn discover_using(get: &dyn Fn(&str, u64, Duration) -> Result<HttpResponse, Stri
 
 /// The planner uses the same complete discovery with redirects disabled. It has
 /// independent CLI state, and never replaces a running recorder's successful cache.
-pub(crate) fn observe_for_plan() -> ReleaseObservation {
-    let checker = Checker::new(env!("CARGO_PKG_VERSION"), Arc::new(now), Arc::new(|| discover_using(&store::get_metadata_response)));
+pub(crate) fn observe_for_plan() -> ReleaseObservation { observe_for_plan_using(store::get_metadata_response) }
+
+/// Acquisition can stop between requests without changing the recorder's checker.
+pub(crate) fn observe_for_plan_using(get: impl Fn(&str, u64, Duration) -> Result<HttpResponse, String> + Send + Sync + 'static) -> ReleaseObservation {
+    let checker = Checker::new(env!("CARGO_PKG_VERSION"), Arc::new(now), Arc::new(move || discover_using(&get)));
     checker.once(); checker.observation()
 }
 

@@ -1,4 +1,5 @@
-//! Read-only stable-release package metadata. A plan is never install permission.
+//! Stable-release selection shared by read-only planning and verified acquisition.
+//! Published checksums establish byte consistency, never permission to install.
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -13,8 +14,8 @@ use crate::store::{self, HttpResponse};
 
 const REPOSITORY: &str = "TrunkRecorder/trunk-recorder-pro";
 const API: &str = "https://api.github.com/repos/TrunkRecorder/trunk-recorder-pro/releases";
-const INVENTORY: &str = "release-inventory.json";
-const INVENTORY_BYTES: u64 = 256 << 10;
+const CHECKSUMS: &str = "SHA256SUMS";
+const CHECKSUM_BYTES: u64 = 256 << 10;
 const DETAIL_BYTES: u64 = 1 << 20;
 const METADATA_TIME: Duration = Duration::from_secs(30);
 const MAX_INTEGER: u64 = 9_007_199_254_740_991;
@@ -25,21 +26,20 @@ struct Assessment { code: &'static str, message: &'static str }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct InventorySource {
+struct ChecksumSource {
     asset_id: u64, url: String, updated_at: String, size: u64, sha256: String,
-    schema_version: u64, declared_source_commit: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Package {
-    id: String, asset_id: u64, filename: String, size: u64, sha256: String,
-    download_url: String, updated_at: String,
+pub(crate) struct Package {
+    pub id: String, pub asset_id: u64, pub filename: String, pub size: u64, pub sha256: String,
+    pub download_url: String, pub updated_at: String,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Plan {
+pub(crate) struct Plan {
     schema_version: u8,
     repository: &'static str,
     created_at: f64,
@@ -52,33 +52,36 @@ struct Plan {
     target: Option<StableRelease>,
     comparison: &'static str,
     assessment: Assessment,
-    inventory: Option<InventorySource>,
-    package: Option<Package>,
-    archive_bytes_verified: bool,
+    checksums: Option<ChecksumSource>,
+    pub package: Option<Package>,
+    pub staged_path: Option<std::path::PathBuf>,
+    #[serde(skip)]
+    pub source: Option<Source>,
+    pub archive_bytes_verified: bool,
     publisher_authentication: &'static str,
     installed_provenance: &'static str,
     compatibility: &'static str,
-    retry_after: Option<f64>,
-    exit_code: u8,
+    pub retry_after: Option<f64>,
+    pub exit_code: u8,
 }
 
 #[derive(Debug)]
-struct Fault { code: &'static str, message: &'static str, exit: u8, retry: Option<f64> }
-fn fault(code: &'static str, message: &'static str, exit: u8) -> Fault { Fault { code, message, exit, retry: None } }
+pub(crate) struct Fault { pub code: &'static str, message: &'static str, pub exit: u8, retry: Option<f64> }
+pub(crate) fn fault(code: &'static str, message: &'static str, exit: u8) -> Fault { Fault { code, message, exit, retry: None } }
 fn invalid() -> Fault { fault("invalidMetadata", "Release metadata is invalid or exceeds this planner's limits.", 1) }
-fn changed() -> Fault { fault("sourceChanged", "The selected release or asset changed; make a new plan.", 1) }
+pub(crate) fn changed() -> Fault { fault("sourceChanged", "The selected release or asset changed; make a new plan.", 1) }
 
 impl Plan {
     fn new(running: &str, os: &str, arch: &str, at: f64) -> Self {
-        Self { schema_version: 1, repository: REPOSITORY, created_at: at, running_version: running.into(),
+        Self { schema_version: 2, repository: REPOSITORY, created_at: at, running_version: running.into(),
             running_prerelease: Version::parse(running).ok().map(|v| !v.pre.is_empty()), os: os.into(), architecture: arch.into(),
             check: None, snapshot_id: None, target: None, comparison: "unknown",
-            assessment: Assessment { code: "unknown", message: "No release observation is available." }, inventory: None, package: None,
+            assessment: Assessment { code: "unknown", message: "No release observation is available." }, checksums: None, package: None, staged_path: None, source: None,
             archive_bytes_verified: false, publisher_authentication: "notEstablished", installed_provenance: "notEstablished",
             compatibility: "notAssessed", retry_after: None, exit_code: 0 }
     }
-    fn report(&mut self, code: &'static str, message: &'static str) { self.assessment = Assessment { code, message }; }
-    fn fail(&mut self, e: Fault) {
+    pub(crate) fn report(&mut self, code: &'static str, message: &'static str) { self.assessment = Assessment { code, message }; }
+    pub(crate) fn fail(&mut self, e: Fault) {
         self.report(e.code, e.message); self.exit_code = e.exit;
         if let Some(t) = e.retry { self.retry_after = Some(self.retry_after.unwrap_or(t).max(t)); }
     }
@@ -87,17 +90,21 @@ impl Plan {
         let target = self.target.as_ref().map(|r| r.tag.as_str()).unwrap_or("none");
         let package = self.package.as_ref().map(|p| format!("\nPackage metadata: {} · {} bytes\nPublished SHA-256: {}", p.filename, p.size, p.sha256)).unwrap_or_default();
         let retry = self.retry_after.map(|t| format!("\nRetry no earlier than Unix time {t:.0}.")).unwrap_or_default();
-        format!("Declared version: {}\nRuntime: {} / {}\nStable target: {} · {}\n{}: {}{}{}\nArchive bytes: not verified. Publisher authentication and installed provenance: not established.\nCompatibility: not assessed. This read-only plan does not authorize installation.",
-            self.running_version, self.os, self.architecture, target, self.comparison, self.assessment.code, self.assessment.message, package, retry)
+        let staged = self.staged_path.as_ref().map(|p| format!("\nVerified archive: {}", p.display())).unwrap_or_default();
+        let verified = if self.archive_bytes_verified { "verified against published SHA-256" } else { "not verified" };
+        format!("Declared version: {}\nRuntime: {} / {}\nStable target: {} · {}\n{}: {}{}{}{}\nArchive bytes: {}. Publisher authentication and installed provenance: not established.\nCompatibility: not assessed. This result does not authorize installation.",
+            self.running_version, self.os, self.architecture, target, self.comparison, self.assessment.code, self.assessment.message, package, retry, staged, verified)
     }
 }
 
 /// Exact requested SemVer; a leading v is accepted, as it is for release tags.
 fn requested(a: &crate::Args) -> Result<Option<Version>, Fault> {
-    if a.positional.iter().map(String::as_str).collect::<Vec<_>>() != ["plan"] ||
-        a.opts.iter().any(|(k, v)| !["json", "version"].contains(&k.as_str()) || v.len() != 1) ||
-        a.get("json").is_some_and(|v| !["0", "1"].contains(&v)) {
-        return Err(fault("invalidArguments", "Usage: trunk-pro update plan [--version VERSION] [--json]", 2));
+    let download = a.positional.first().is_some_and(|s| s == "download");
+    if a.positional.len() != 1 || !a.positional.first().is_some_and(|s| ["plan", "download"].contains(&s.as_str())) ||
+        a.opts.iter().any(|(k, v)| !["json", "version"].contains(&k.as_str()) && !(download && k == "output") || v.len() != 1) ||
+        a.get("json").is_some_and(|v| !["0", "1"].contains(&v)) ||
+        (download && a.get("output").is_none_or(|s| s.is_empty() || s == "1")) {
+        return Err(fault("invalidArguments", "Usage: trunk-pro update plan [--version VERSION] [--json], or update download [--version VERSION] --output DIR [--json]", 2));
     }
     a.get("version").map(|v| {
         let v = v.strip_prefix('v').unwrap_or(v);
@@ -107,17 +114,44 @@ fn requested(a: &crate::Args) -> Result<Option<Version>, Fault> {
 }
 
 pub fn cli(a: &crate::Args) {
-    let mut plan = Plan::new(env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, crate::clock::unix_s());
-    match requested(a) {
-        Err(e) => plan.fail(e),
-        Ok(want) => {
-            let observation = release_check::observe_for_plan();
-            let began = Instant::now();
-            plan = assess(plan, want.as_ref(), observation, &store::get_metadata_response, &|| began.elapsed(), &crate::clock::unix_s);
-        }
-    }
+    let plan = execute(a);
     println!("{}", plan.output(a.flag("json")));
     if plan.exit_code != 0 { std::process::exit(plan.exit_code as i32); }
+}
+fn execute(a: &crate::Args) -> Plan {
+    let mut plan = Plan::new(env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, crate::clock::unix_s());
+    let want = match requested(a) { Ok(w) => w, Err(e) => { plan.fail(e); return plan; } };
+    let download = a.positional[0] == "download";
+    // Open the explicitly selected root before network I/O. Planning opens no files.
+    let destination = if download {
+        match crate::update_download::Destination::open(std::path::Path::new(a.get("output").unwrap())) {
+            Ok(d) => Some(d), Err(e) => { plan.fail(e); return plan; }
+        }
+    } else { None };
+    let stop = if download {
+        match crate::update_download::Cancellation::install() { Ok(s) => Some(s), Err(e) => { plan.fail(e); return plan; } }
+    } else { None };
+    let observation = if let Some(stop) = &stop {
+        let flag = stop.shared_flag();
+        release_check::observe_for_plan_using(move |url, limit, timeout| {
+            if flag.load(std::sync::atomic::Ordering::Acquire) { return Err("Cancelled".into()); }
+            store::get_metadata_response(url, limit, timeout)
+        })
+    } else { release_check::observe_for_plan() };
+    let began = Instant::now();
+    plan = assess(plan, want.as_ref(), observation, &|url, limit, timeout| {
+        if stop.as_ref().is_some_and(|s| s.flag().load(std::sync::atomic::Ordering::Acquire)) { return Err("Cancelled".into()); }
+        store::get_metadata_response(url, limit, timeout)
+    }, &|| began.elapsed(), &crate::clock::unix_s);
+    if stop.as_ref().is_some_and(|s| s.flag().load(std::sync::atomic::Ordering::Acquire)) {
+        plan.fail(crate::update_download::cancelled()); return plan;
+    }
+    if let (Some(destination), Some(stop)) = (destination, stop) {
+        if plan.exit_code == 0 {
+            if let Err(e) = crate::update_download::acquire(&mut plan, destination, stop.flag()) { plan.fail(e); }
+        }
+    }
+    plan
 }
 
 fn select(rows: &[StableRelease], want: Option<&Version>) -> Result<Option<StableRelease>, Fault> {
@@ -136,11 +170,20 @@ fn select(rows: &[StableRelease], want: Option<&Version>) -> Result<Option<Stabl
     Ok(Some(matches[0].0.clone()))
 }
 
-fn native_package(os: &str, arch: &str) -> Option<&'static str> {
-    match (os, arch) {
-        ("linux", "x86_64") => Some("linux-x86_64"), ("linux", "aarch64") => Some("linux-aarch64"),
-        ("windows", "x86_64") => Some("windows-x86_64"), ("macos", "x86_64" | "aarch64") => Some("macos-cli"), _ => None,
-    }
+/// The invoked CLI chooses NativeCli. OS alone must never select a DMG or browser bundle.
+#[derive(Clone, Copy, PartialEq)]
+enum PackageKind { NativeCli, MacosApp, Browser }
+struct Mapping { id: &'static str, kind: PackageKind, os: &'static str, architectures: &'static [&'static str], suffix: &'static str }
+const MAPPINGS: &[Mapping] = &[
+    Mapping { id: "browser", kind: PackageKind::Browser, os: "browser", architectures: &["wasm32"], suffix: "browser.zip" },
+    Mapping { id: "linux-aarch64", kind: PackageKind::NativeCli, os: "linux", architectures: &["aarch64"], suffix: "linux-aarch64.tar.gz" },
+    Mapping { id: "linux-x86_64", kind: PackageKind::NativeCli, os: "linux", architectures: &["x86_64"], suffix: "linux-x86_64.tar.gz" },
+    Mapping { id: "macos-app", kind: PackageKind::MacosApp, os: "macos", architectures: &["aarch64", "x86_64"], suffix: "macos.dmg" },
+    Mapping { id: "macos-cli", kind: PackageKind::NativeCli, os: "macos", architectures: &["aarch64", "x86_64"], suffix: "macos-universal.tar.gz" },
+    Mapping { id: "windows-x86_64", kind: PackageKind::NativeCli, os: "windows", architectures: &["x86_64"], suffix: "windows-x86_64.zip" },
+];
+fn package_mapping(kind: PackageKind, os: &str, arch: &str) -> Option<&'static Mapping> {
+    MAPPINGS.iter().find(|m| m.kind == kind && m.os == os && m.architectures.contains(&arch))
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -178,7 +221,7 @@ fn download_url(url: &str, tag: &str, filename: &str) -> bool {
         percent_encoding::percent_decode_str(parts[1]).decode_utf8().is_ok_and(|s| s == filename)
 }
 
-fn inventory_destination(url: &str, initial: &str, browser: &str) -> bool {
+pub(crate) fn asset_destination(url: &str, initial: &str, browser: &str) -> bool {
     if url == initial || url == browser { return true; }
     let Some(u) = uri(url) else { return false; };
     if u.authority().map(|a| a.as_str()) != Some("release-assets.githubusercontent.com") { return false; }
@@ -189,13 +232,13 @@ fn inventory_destination(url: &str, initial: &str, browser: &str) -> bool {
 }
 
 fn validate_asset(a: &Asset, tag: &str) -> Result<(), Fault> {
-    if a.state != "uploaded" || a.size == 0 || a.size > MAX_INTEGER || a.name.len() > 192 ||
+    if !safe_filename(&a.name) || a.state != "uploaded" || a.size == 0 || a.size > MAX_INTEGER || a.name.len() > 192 ||
         !download_url(&a.browser_download_url, tag, &a.name) || chrono::DateTime::parse_from_rfc3339(&a.updated_at).is_err() { return Err(invalid()); }
     Ok(())
 }
 fn matches_digest(a: &Asset, sha: &str) -> bool { a.digest.as_ref().is_none_or(|d| d == &format!("sha256:{sha}")) }
 
-type Fetch<'a> = dyn Fn(&str, u64, Duration) -> Result<HttpResponse, String> + 'a;
+pub(crate) type Fetch<'a> = dyn Fn(&str, u64, Duration) -> Result<HttpResponse, String> + 'a;
 struct Phase<'a> {
     fetch: &'a Fetch<'a>, elapsed: &'a dyn Fn() -> Duration, unix: &'a dyn Fn() -> f64,
     retry_after: Option<f64>, cooldown: Option<Duration>,
@@ -236,48 +279,52 @@ impl Phase<'_> {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Inventory {
-    schema_version: u64, repository: String, source_commit: String, declared_version: String,
-    package_version: String, tag: Option<String>, channel: String, artifacts: Vec<Item>,
-}
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Item { id: String, runtime: String, platform: Option<String>, architectures: Vec<String>, format: String, filename: String, size: u64, sha256: String }
-
-struct Mapping { id: &'static str, runtime: &'static str, platform: Option<&'static str>, architectures: &'static [&'static str], format: &'static str, suffix: &'static str }
-const MAPPINGS: &[Mapping] = &[
-    Mapping { id: "browser", runtime: "browser", platform: None, architectures: &["wasm32"], format: "zip", suffix: "browser.zip" },
-    Mapping { id: "linux-aarch64", runtime: "native", platform: Some("linux"), architectures: &["aarch64"], format: "tar.gz", suffix: "linux-aarch64.tar.gz" },
-    Mapping { id: "linux-x86_64", runtime: "native", platform: Some("linux"), architectures: &["x86_64"], format: "tar.gz", suffix: "linux-x86_64.tar.gz" },
-    Mapping { id: "macos-app", runtime: "native", platform: Some("macos"), architectures: &["aarch64", "x86_64"], format: "dmg", suffix: "macos.dmg" },
-    Mapping { id: "macos-cli", runtime: "native", platform: Some("macos"), architectures: &["aarch64", "x86_64"], format: "tar.gz", suffix: "macos-universal.tar.gz" },
-    Mapping { id: "windows-x86_64", runtime: "native", platform: Some("windows"), architectures: &["x86_64"], format: "zip", suffix: "windows-x86_64.zip" },
-];
-
-fn inventory(bytes: &[u8], target: &StableRelease, d: &Detail) -> Result<Inventory, Fault> {
-    let raw = unique_json(bytes, INVENTORY_BYTES)?;
-    if raw.get("tag").is_none() || raw.get("artifacts").and_then(Value::as_array).is_none_or(|items| items.iter().any(|i| i.get("platform").is_none())) { return Err(invalid()); }
-    let i: Inventory = serde_json::from_value(raw).map_err(|_| invalid())?;
-    let version = Version::parse(&i.package_version).ok().filter(|v| v.pre.is_empty());
-    if i.schema_version != 1 || !i.repository.eq_ignore_ascii_case(REPOSITORY) || i.source_commit.len() != 40 || !lower_hex(&i.source_commit) ||
-        i.declared_version.len() > 128 || i.package_version.len() > 128 || i.declared_version != i.package_version || version.as_ref().map(ToString::to_string).as_deref() != Some(target.version.as_str()) ||
-        i.tag.as_deref() != Some(target.tag.as_str()) || target.tag.strip_prefix('v') != Some(i.package_version.as_str()) || i.channel != "stable" || i.artifacts.len() != 6 { return Err(invalid()); }
-    let mut ids = BTreeSet::new(); let mut names = BTreeSet::new();
-    for a in &i.artifacts {
-        let m = MAPPINGS.iter().find(|m| m.id == a.id).ok_or_else(invalid)?;
-        if !ids.insert(&a.id) || !names.insert(&a.filename) || a.runtime != m.runtime || a.platform.as_deref() != m.platform || a.architectures.iter().map(String::as_str).collect::<Vec<_>>() != m.architectures ||
-            a.format != m.format || a.filename != format!("trunk-pro-{}-{}", i.package_version, m.suffix) || a.size == 0 || a.size > MAX_INTEGER || a.sha256.len() != 64 || !lower_hex(&a.sha256) { return Err(invalid()); }
-        let published = single_asset(d, &a.filename)?.ok_or_else(invalid)?;
-        validate_asset(published, &target.tag)?;
-        if published.size != a.size || !matches_digest(published, &a.sha256) { return Err(invalid()); }
+/// GNU sha256sum text/binary records, with flat portable names only. Ambiguous
+/// duplicate records are errors even when their digests happen to be identical.
+fn checksums(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, String>, Fault> {
+    if bytes.len() as u64 > CHECKSUM_BYTES { return Err(invalid()); }
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    let mut sums = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        if line.is_empty() { continue; }
+        let b = line.as_bytes();
+        if b.len() < 67 || !b[..64].iter().all(u8::is_ascii_hexdigit) || b[64] != b' ' || ![b' ', b'*'].contains(&b[65]) { return Err(invalid()); }
+        let name = &line[66..];
+        if !safe_filename(name) || sums.insert(name.into(), line[..64].to_ascii_lowercase()).is_some() || sums.len() > 1000 { return Err(invalid()); }
     }
-    Ok(i)
+    if sums.is_empty() { return Err(invalid()); }
+    Ok(sums)
 }
-fn lower_hex(s: &str) -> bool { s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
+pub(crate) fn safe_filename(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 192 && s.as_bytes()[0].is_ascii_alphanumeric() &&
+        s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b)) && !s.ends_with('.') &&
+        !["CON", "PRN", "AUX", "NUL", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"].contains(&s.split('.').next().unwrap().to_ascii_uppercase().as_str())
+}
 
-fn assess(mut plan: Plan, want: Option<&Version>, observation: ReleaseObservation, fetch: &Fetch<'_>, elapsed: &dyn Fn() -> Duration, unix: &dyn Fn() -> f64) -> Plan {
+/// Only the relevant immutable observations participate in revalidation; adding
+/// an unrelated platform asset is harmless. Replacing either selected asset isn't.
+#[derive(Clone, Debug)]
+pub(crate) struct Source { target: StableRelease, sums: Asset, package: Asset }
+impl Source {
+    pub(crate) fn api_url(&self) -> String { format!("{API}/assets/{}", self.package.id) }
+    pub(crate) fn revalidate(&self, fetch: &Fetch<'_>, elapsed: &dyn Fn() -> Duration, unix: &dyn Fn() -> f64) -> Result<Option<f64>, Fault> {
+        let mut phase = Phase { fetch, elapsed, unix, retry_after: None, cooldown: None };
+        let result = self.read_again(&mut phase);
+        result.map(|()| phase.retry_after)
+    }
+    fn read_again(&self, phase: &mut Phase<'_>) -> Result<(), Fault> {
+        let url = format!("{API}/{}", self.target.id);
+        let after = phase.read(&url, DETAIL_BYTES, &|u| u == url)?;
+        let after = detail(&after.body, &self.target)?;
+        if single_asset(&after, CHECKSUMS)? != Some(&self.sums) || single_asset(&after, &self.package.name)? != Some(&self.package) { return Err(changed()); }
+        Ok(())
+    }
+}
+
+fn assess(plan: Plan, want: Option<&Version>, observation: ReleaseObservation, fetch: &Fetch<'_>, elapsed: &dyn Fn() -> Duration, unix: &dyn Fn() -> f64) -> Plan {
+    assess_kind(plan, PackageKind::NativeCli, want, observation, fetch, elapsed, unix)
+}
+fn assess_kind(mut plan: Plan, kind: PackageKind, want: Option<&Version>, observation: ReleaseObservation, fetch: &Fetch<'_>, elapsed: &dyn Fn() -> Duration, unix: &dyn Fn() -> f64) -> Plan {
     plan.retry_after = observation.status.retry_after.filter(|_| observation.status.error.is_some());
     plan.snapshot_id = observation.snapshot_id;
     plan.check = Some(observation.status);
@@ -292,31 +339,31 @@ fn assess(mut plan: Plan, want: Option<&Version>, observation: ReleaseObservatio
         }).unwrap_or("unknown");
         plan.target = Some(target.clone());
         if want.is_none() && ["matching", "downgrade"].contains(&plan.comparison) { plan.report("noUpgrade", "There is no newer stable version relative to this declared version."); return Ok(()); }
-        let Some(package_id) = native_package(&plan.os, &plan.architecture) else { plan.report("unsupportedPlatform", "No native CLI package mapping is supported for this runtime."); return Ok(()); };
+        let Some(mapping) = package_mapping(kind, &plan.os, &plan.architecture) else { plan.report("unsupportedPlatform", "No package mapping is supported for this runtime and package kind."); return Ok(()); };
         let detail_url = format!("{API}/{}", target.id);
         let before = phase.read(&detail_url, DETAIL_BYTES, &|u| u == detail_url)?;
         let before = detail(&before.body, &target)?;
-        let Some(asset) = single_asset(&before, INVENTORY)? else { plan.report("inventoryMissing", "No package inventory was found in this release metadata; release browsing remains available."); return Ok(()); };
+        let filename = format!("trunk-pro-{}-{}", target.version, mapping.suffix);
+        let Some(selected) = single_asset(&before, &filename)? else { plan.report("packageMissing", "No package for this runtime is published in the selected release."); return Ok(()); };
+        validate_asset(selected, &target.tag)?;
+        if selected.size > crate::update_download::MAX_ARCHIVE { return Err(invalid()); }
+        let Some(asset) = single_asset(&before, CHECKSUMS)? else { plan.report("checksumsMissing", "The release has no SHA256SUMS; no verified package was selected."); return Ok(()); };
         validate_asset(asset, &target.tag)?;
-        if asset.size > INVENTORY_BYTES { return Err(invalid()); }
+        if asset.size > CHECKSUM_BYTES { return Err(invalid()); }
         let initial = format!("{API}/assets/{}", asset.id);
-        let r = phase.read(&initial, INVENTORY_BYTES, &|u| inventory_destination(u, &initial, &asset.browser_download_url))?;
+        let r = phase.read(&initial, CHECKSUM_BYTES, &|u| asset_destination(u, &initial, &asset.browser_download_url))?;
         let sha = crate::toolkit::sha256_hex(&r.body);
         if r.body.len() as u64 != asset.size || !matches_digest(asset, &sha) { return Err(invalid()); }
-        let raw = unique_json(&r.body, INVENTORY_BYTES)?;
-        let schema = raw.get("schemaVersion").and_then(Value::as_u64).filter(|n| *n > 0 && *n <= MAX_INTEGER).ok_or_else(invalid)?;
-        plan.inventory = Some(InventorySource { asset_id: asset.id, url: initial, updated_at: asset.updated_at.clone(), size: asset.size, sha256: sha,
-            schema_version: schema, declared_source_commit: None });
-        if schema != 1 { plan.report("inventoryUnsupported", "This inventory schema is not supported; no package was selected."); return Ok(()); }
-        let inventory = inventory(&r.body, &target, &before)?;
-        plan.inventory.as_mut().unwrap().declared_source_commit = Some(inventory.source_commit);
-        let item = inventory.artifacts.iter().find(|a| a.id == package_id).unwrap();
-        let selected = single_asset(&before, &item.filename)?.unwrap();
-        let after = phase.read(&detail_url, DETAIL_BYTES, &|u| u == detail_url)?;
-        if detail(&after.body, &target)? != before { return Err(changed()); }
-        plan.package = Some(Package { id: item.id.clone(), asset_id: selected.id, filename: item.filename.clone(), size: item.size, sha256: item.sha256.clone(),
+        let sums = checksums(&r.body)?;
+        let sum = sums.get(&filename).ok_or_else(|| fault("checksumMissing", "SHA256SUMS has no exact record for the selected package.", 1))?;
+        if !matches_digest(selected, sum) { return Err(invalid()); }
+        let source = Source { target: target.clone(), sums: asset.clone(), package: selected.clone() };
+        source.read_again(&mut phase)?;
+        plan.checksums = Some(ChecksumSource { asset_id: asset.id, url: initial, updated_at: asset.updated_at.clone(), size: asset.size, sha256: sha });
+        plan.package = Some(Package { id: mapping.id.into(), asset_id: selected.id, filename, size: selected.size, sha256: sum.clone(),
             download_url: selected.browser_download_url.clone(), updated_at: selected.updated_at.clone() });
-        plan.report("packageMetadataAvailable", "Published metadata identifies a package. Its archive bytes and installation requirements are not verified.");
+        plan.source = Some(source);
+        plan.report("packageMetadataAvailable", "The selected asset agrees with published checksums. Its archive bytes and installation requirements are not verified.");
         Ok(())
     })();
     if let Err(e) = result { plan.fail(e); }
@@ -362,16 +409,14 @@ fn unique_json(bytes: &[u8], limit: u64) -> Result<Value, Fault> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::{BTreeMap, VecDeque};
     use serde_json::json;
 
-    // Generated by the independently pinned inventory producer from six synthetic
-    // byte files. Its sourceCommit is synthetic, not an installed-build claim.
-    const GOLD: &[u8] = include_bytes!("../tests/fixtures/release-inventory-v1.json");
-    fn golden() -> Value { serde_json::from_slice(GOLD).unwrap() }
+    pub(crate) const GOLD: &[u8] = include_bytes!("../tests/fixtures/update-SHA256SUMS");
+    pub(crate) const ARCHIVE: &[u8] = b"synthetic archive; never executed\n";
     fn target() -> StableRelease { StableRelease { id: 7, tag: "v1.2.3".into(), version: "1.2.3".into(),
         url: "https://github.com/TrunkRecorder/trunk-recorder-pro/releases/tag/v1.2.3".into(), published_at: 1000.0 } }
     fn observation() -> ReleaseObservation {
@@ -382,21 +427,22 @@ mod tests {
             history: release_check::HistoryStatus { snapshot_id: Some("fixture-snapshot".into()), release_count: Some(1), stable_version_count: Some(1) },
         } }
     }
-    fn published(bytes: &[u8]) -> Value {
-        let mut assets = vec![json!({"id":90,"name":INVENTORY,"size":bytes.len(),"state":"uploaded",
-            "browser_download_url":format!("https://github.com/{REPOSITORY}/releases/download/v1.2.3/{INVENTORY}"),
+    pub(crate) fn published(bytes: &[u8]) -> Value {
+        let mut assets = vec![json!({"id":90,"name":CHECKSUMS,"size":bytes.len(),"state":"uploaded",
+            "browser_download_url":format!("https://github.com/{REPOSITORY}/releases/download/v1.2.3/{CHECKSUMS}"),
             "updated_at":"1970-01-01T00:16:40Z","digest":format!("sha256:{}",crate::toolkit::sha256_hex(bytes))})];
-        for (n, a) in golden()["artifacts"].as_array().unwrap().iter().enumerate() {
-            assets.push(json!({"id":n+10,"name":a["filename"],"size":a["size"],"state":"uploaded",
-                "browser_download_url":format!("https://github.com/{REPOSITORY}/releases/download/v1.2.3/{}",a["filename"].as_str().unwrap()),
-                "updated_at":"1970-01-01T00:16:40Z","digest":format!("sha256:{}",a["sha256"].as_str().unwrap())}));
+        for (n, m) in MAPPINGS.iter().enumerate() {
+            let filename = format!("trunk-pro-1.2.3-{}", m.suffix);
+            assets.push(json!({"id":n+10,"name":filename,"size":ARCHIVE.len(),"state":"uploaded",
+                "browser_download_url":format!("https://github.com/{REPOSITORY}/releases/download/v1.2.3/{filename}"),
+                "updated_at":"1970-01-01T00:16:40Z","digest":format!("sha256:{}",crate::toolkit::sha256_hex(ARCHIVE))}));
         }
         json!({"id":7,"tag_name":"v1.2.3","draft":false,"prerelease":false,"html_url":target().url,
             "published_at":"1970-01-01T00:16:40Z","assets":assets})
     }
     fn raw(body: Vec<u8>) -> HttpResponse { HttpResponse { status: 200, headers: BTreeMap::new(), body, body_complete: true } }
     fn response(v: Value) -> HttpResponse { raw(serde_json::to_vec(&v).unwrap()) }
-    fn responses(bytes: Vec<u8>) -> Vec<HttpResponse> { let d = published(&bytes); vec![response(d.clone()), raw(bytes), response(d)] }
+    pub(crate) fn responses(bytes: Vec<u8>) -> Vec<HttpResponse> { let d = published(&bytes); vec![response(d.clone()), raw(bytes), response(d)] }
     fn run_as(running: &str, os: &str, arch: &str, want: Option<&Version>, observation: ReleaseObservation, responses: Vec<HttpResponse>) -> (Plan, Vec<String>) {
         let queue = RefCell::new(VecDeque::from(responses)); let calls = RefCell::new(Vec::new());
         let out = assess(Plan::new(running, os, arch, 1000.0), want, observation, &|url, limit, timeout| {
@@ -405,19 +451,23 @@ mod tests {
         }, &|| Duration::ZERO, &|| 1000.0);
         (out, calls.into_inner())
     }
-    fn run(rs: Vec<HttpResponse>) -> (Plan, Vec<String>) { run_as("1.0.0", "linux", "x86_64", None, observation(), rs) }
+    pub(crate) fn run(rs: Vec<HttpResponse>) -> (Plan, Vec<String>) { run_as("1.0.0", "linux", "x86_64", None, observation(), rs) }
     fn code(out: &Plan, expected: &str, exit: u8) { assert_eq!(out.assessment.code, expected); assert_eq!(out.exit_code, exit); }
 
     #[test]
-    fn producer_fixture_selects_each_native_cli_mapping_without_archive_requests() {
-        for (os, arch, id) in [("linux","x86_64","linux-x86_64"),("linux","aarch64","linux-aarch64"),
-            ("windows","x86_64","windows-x86_64"),("macos","aarch64","macos-cli"),("macos","x86_64","macos-cli")] {
-            let (out, calls) = run_as("0.6.2", os, arch, None, observation(), responses(GOLD.to_vec()));
-            code(&out,"packageMetadataAvailable",0); assert_eq!(out.package.as_ref().unwrap().id,id);
-            assert_eq!(calls, [format!("{API}/7"),format!("{API}/assets/90"),format!("{API}/7")]);
-            assert_eq!(out.inventory.as_ref().unwrap().declared_source_commit.as_deref(),Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
-            assert!(!out.archive_bytes_verified); assert_eq!(out.installed_provenance,"notEstablished"); assert_eq!(out.compatibility,"notAssessed");
+    fn checksum_fixture_selects_native_cli_without_archive_requests() {
+        for (os,arch,id) in [("linux","x86_64","linux-x86_64"),("linux","aarch64","linux-aarch64"),("windows","x86_64","windows-x86_64"),("macos","aarch64","macos-cli"),("macos","x86_64","macos-cli")] {
+            let(out,calls)=run_as("0.6.2",os,arch,None,observation(),responses(GOLD.to_vec()));code(&out,"packageMetadataAvailable",0);
+            assert_eq!(out.package.as_ref().unwrap().id,id);assert_eq!(calls,[format!("{API}/7"),format!("{API}/assets/90"),format!("{API}/7")]);
+            assert!(!out.archive_bytes_verified);assert_eq!(out.installed_provenance,"notEstablished");assert_eq!(out.compatibility,"notAssessed");
         }
+        for m in MAPPINGS { for arch in m.architectures {
+            let queue=RefCell::new(VecDeque::from(responses(GOLD.to_vec())));
+            let out=assess_kind(Plan::new("1.0.0",m.os,arch,1000.0),m.kind,None,observation(),&|_,_,_|Ok(queue.borrow_mut().pop_front().unwrap()),&||Duration::ZERO,&||1000.0);
+            code(&out,"packageMetadataAvailable",0);assert_eq!(out.package.unwrap().id,m.id);
+        } }
+        assert!(package_mapping(PackageKind::NativeCli,"browser","wasm32").is_none());
+        assert!(package_mapping(PackageKind::NativeCli,"docker","amd64").is_none());
     }
     #[test]
     fn text_and_json_explain_observations_without_install_or_authentication_claims() {
@@ -428,9 +478,11 @@ mod tests {
         assert_eq!(v["package"]["assetId"],12); assert_eq!(v["package"]["id"],"linux-x86_64"); assert_eq!(v["retryAfter"],Value::Null);
     }
     #[test]
-    fn missing_inventory_is_an_expected_legacy_result() {
-        let mut d=published(GOLD);d["assets"].as_array_mut().unwrap().remove(0);
-        let (out,calls)=run(vec![response(d)]);code(&out,"inventoryMissing",0);assert_eq!(calls.len(),1);assert!(out.package.is_none());assert!(out.inventory.is_none());
+    fn missing_checksums_or_package_are_explicit_diagnostics() {
+        for (index,expected) in [(0,"checksumsMissing"),(3,"packageMissing")] {
+            let mut d=published(GOLD);d["assets"].as_array_mut().unwrap().remove(index);
+            let(out,calls)=run(vec![response(d)]);code(&out,expected,0);assert_eq!(calls.len(),1);assert!(out.package.is_none());assert!(out.checksums.is_none());
+        }
     }
     #[test]
     fn unsupported_platform_does_not_fetch_assets() {
@@ -439,44 +491,36 @@ mod tests {
         }
     }
     #[test]
-    fn unknown_schema_is_distinct_from_invalid_v1() {
-        let mut v=golden();v["schemaVersion"]=json!(2);let (out,calls)=run(responses(serde_json::to_vec(&v).unwrap()));
-        code(&out,"inventoryUnsupported",0);assert_eq!(calls.len(),2);assert_eq!(out.inventory.unwrap().schema_version,2);assert!(out.package.is_none());
-        for n in [json!(null),json!(0),json!(1.0),json!("1"),json!(true)] {
-            let mut v=golden();v["schemaVersion"]=n;let (out,_)=run(responses(serde_json::to_vec(&v).unwrap()));code(&out,"invalidMetadata",1);
+    fn only_selected_platform_presence_and_facts_are_required() {
+        let mut d=published(GOLD);d["assets"].as_array_mut().unwrap().retain(|a| a["name"]==CHECKSUMS || a["name"]=="trunk-pro-1.2.3-linux-x86_64.tar.gz");
+        let mut after=d.clone();after["assets"].as_array_mut().unwrap().push(json!({"id":999,"name":"future-package","size":0,"state":"new","updated_at":"bad","browser_download_url":"bad"}));
+        let(out,_)=run(vec![response(d),raw(GOLD.to_vec()),response(after)]);code(&out,"packageMetadataAvailable",0);
+    }
+    #[test]
+    fn checksum_text_rejects_ambiguity_malformed_records_and_missing_exact_name() {
+        for bytes in [b"".to_vec(),vec![255],b"# comment".to_vec(),format!("{} ./archive.zip\n","a".repeat(64)).into_bytes(),
+            [GOLD,GOLD].concat(),format!("{}  a.zip\n{}  a.zip\n","a".repeat(64),"b".repeat(64)).into_bytes(),
+            format!("{} a.zip\n","a".repeat(64)).into_bytes(),format!("{}  a.zip\n","g".repeat(64)).into_bytes()] {
+            let(out,_)=run(responses(bytes));code(&out,"invalidMetadata",1);assert!(out.package.is_none());
+        }
+        let sums=format!("{}  other.zip\n",crate::toolkit::sha256_hex(ARCHIVE));let(out,_)=run(responses(sums.into_bytes()));code(&out,"checksumMissing",1);
+        let sums=String::from_utf8(GOLD.to_vec()).unwrap().lines().map(|l|format!("{}{}\n",l[..64].to_ascii_uppercase(),&l[64..])).collect::<String>();
+        assert!(checksums(sums.as_bytes()).is_ok());
+        let(out,_)=run(responses(sums.into_bytes()));code(&out,"packageMetadataAvailable",0);
+        assert!(checksums(String::from_utf8(GOLD.to_vec()).unwrap().replace("  "," *").replace('\n',"\r\n").as_bytes()).is_ok());
+    }
+    #[test]
+    fn unsafe_checksum_names_are_rejected() {
+        for name in ["../escape","/escape","a/b","a\\b","a:b","a b",".hidden","a.","CON.zip","NUL","COM1.zip","a\t.zip","a%2f.zip","é.zip"] {
+            let bytes=format!("{}  {name}\n","a".repeat(64));assert!(checksums(bytes.as_bytes()).is_err(),"{name}");
         }
     }
     #[test]
-    fn invalid_inventory_identity_and_version_relationships_are_rejected() {
-        for (key,value) in [("repository",json!("evil/trunk-recorder-pro")),("repository",json!("https://github.com/TrunkRecorder/trunk-recorder-pro")),
-            ("sourceCommit",json!("A".repeat(40))),("sourceCommit",json!("abc")),("declaredVersion",json!("1.0.0")),("declaredVersion",json!("v1.2.3")),
-            ("packageVersion",json!("1.2.3-dev.aaaaaaa")),("packageVersion",json!("1.2.3+other")),("tag",json!(null)),("tag",json!("v1.2.4")),
-            ("channel",json!("development")),("unexpected",json!(1))] {
-            let mut v=golden();v[key]=value;let(out,_)=run(responses(serde_json::to_vec(&v).unwrap()));code(&out,"invalidMetadata",1);assert!(out.package.is_none());
-        }
-        let mut v=golden();v.as_object_mut().unwrap().remove("tag");let(out,_)=run(responses(serde_json::to_vec(&v).unwrap()));code(&out,"invalidMetadata",1);
-    }
-    #[test]
-    fn artifact_types_mappings_names_sizes_and_hashes_are_strict() {
-        for (key,value) in [("id",json!("other")),("runtime",json!("native")),("platform",json!("linux")),("architectures",json!(["x86_64"])),
-            ("format",json!("tar.gz")),("filename",json!("../evil.zip")),("filename",json!("trunk-pro-1.2.3-browser.zip/extra")),
-            ("size",json!(0)),("size",json!(-1)),("size",json!(1.5)),("size",json!(9_007_199_254_740_992u64)),
-            ("sha256",json!("A".repeat(64))),("sha256",json!("0".repeat(63))),("extra",json!(true))] {
-            let mut v=golden();v["artifacts"][0][key]=value;let(out,_)=run(responses(serde_json::to_vec(&v).unwrap()));code(&out,"invalidMetadata",1);
-        }
-        for missing in ["platform","runtime","sha256"] {let mut v=golden();v["artifacts"][0].as_object_mut().unwrap().remove(missing);let(out,_)=run(responses(serde_json::to_vec(&v).unwrap()));code(&out,"invalidMetadata",1);}
-        for extra in [false,true] {let mut v=golden();if extra {let a=v["artifacts"][0].clone();v["artifacts"].as_array_mut().unwrap().push(a);} else {v["artifacts"].as_array_mut().unwrap().pop();}let(out,_)=run(responses(serde_json::to_vec(&v).unwrap()));code(&out,"invalidMetadata",1);}
-        let mut v=golden();v["artifacts"][1]=v["artifacts"][0].clone();let(out,_)=run(responses(serde_json::to_vec(&v).unwrap()));code(&out,"invalidMetadata",1);
-    }
-    #[test]
-    fn duplicate_keys_trailing_json_depth_nodes_and_byte_limits_are_bounded() {
+    fn duplicate_json_keys_and_parser_budgets_are_bounded() {
         for body in [br#"{"a":1,"a":1}"#.to_vec(),br#"{"nested":{"a":1,"a":2}}"#.to_vec(),b"{} {}".to_vec(),
-            [vec![b'[';18],b"null".to_vec(),vec![b']';18]].concat(),format!("[{}null]","null,".repeat(32_768)).into_bytes(),vec![b' ';INVENTORY_BYTES as usize+1]] {
-            assert!(unique_json(&body,INVENTORY_BYTES).is_err());
-        }
-        let dup=String::from_utf8(GOLD.to_vec()).unwrap().replacen("\"schemaVersion\": 1","\"schemaVersion\": 1, \"schemaVersion\": 1",1);
-        let(out,_)=run(responses(dup.into_bytes()));code(&out,"invalidMetadata",1);
+            [vec![b'[';18],b"null".to_vec(),vec![b']';18]].concat(),format!("[{}null]","null,".repeat(32_768)).into_bytes(),vec![b' ';DETAIL_BYTES as usize+1]] { assert!(unique_json(&body,DETAIL_BYTES).is_err()); }
         let mut rs=responses(GOLD.to_vec());rs[1].body_complete=false;let(out,_)=run(rs);code(&out,"invalidMetadata",1);
+        let(out,_)=run(responses(vec![b' ';CHECKSUM_BYTES as usize+1]));code(&out,"invalidMetadata",1);
     }
     #[test]
     fn release_identity_and_eligibility_must_match_the_pinned_catalogue() {
@@ -488,7 +532,7 @@ mod tests {
     #[test]
     fn github_asset_identity_size_digest_and_state_are_bound() {
         for (index,key,value) in [(0,"digest",json!(format!("sha256:{}","0".repeat(64)))),(0,"size",json!(GOLD.len()+1)),
-            (0,"state",json!("new")),(0,"size",json!(INVENTORY_BYTES+1)),(3,"size",json!(1)),(3,"digest",json!("sha256:invalid")),
+            (0,"state",json!("new")),(0,"size",json!(CHECKSUM_BYTES+1)),(3,"size",json!(0)),(3,"digest",json!("sha256:invalid")),
             (3,"browser_download_url",json!("https://evil.example/archive")),(0,"id",json!(0)),(0,"updated_at",json!("not a time"))] {
             let mut d=published(GOLD);d["assets"][index][key]=value;let rs=vec![response(d.clone()),raw(GOLD.to_vec()),response(d)];let(out,_)=run(rs);code(&out,"invalidMetadata",1);assert!(out.package.is_none());
         }
@@ -549,6 +593,11 @@ mod tests {
         let(out,calls)=run(vec![r]);code(&out,"rateLimited",1);assert_eq!(calls.len(),1);assert_eq!(out.retry_after,Some(1300.0));
     }
     #[test]
+    fn final_source_observation_can_be_valid_but_exhaust_quota() {
+        let mut rs=responses(GOLD.to_vec());rs[2].headers.insert("x-ratelimit-remaining".into(),"0".into());rs[2].headers.insert("x-ratelimit-reset".into(),"1300".into());
+        let(out,calls)=run(rs);code(&out,"packageMetadataAvailable",0);assert_eq!(out.retry_after,Some(1300.0));assert!(out.package.is_some());assert_eq!(calls.len(),3);
+    }
+    #[test]
     fn no_upgrade_and_explicit_downgrade_inspection_are_distinct() {
         for running in ["1.2.3","2.0.0-dev.1"] {let(out,calls)=run_as(running,"linux","x86_64",None,observation(),vec![]);code(&out,"noUpgrade",0);assert!(calls.is_empty());}
         let want=Version::parse("1.2.3").unwrap();let(out,_)=run_as("2.0.0","linux","x86_64",Some(&want),observation(),responses(GOLD.to_vec()));code(&out,"packageMetadataAvailable",0);assert_eq!(out.comparison,"downgrade");assert!(!out.archive_bytes_verified);
@@ -588,12 +637,11 @@ mod tests {
         for (status,expected) in [(404,"sourceChanged"),(500,"networkError")] {let mut r=raw(vec![]);r.status=status;let(out,calls)=run(vec![r]);code(&out,expected,1);assert_eq!(calls.len(),1);}
     }
     #[test]
-    fn stable_build_metadata_and_reordered_records_remain_valid() {
-        let mut v=golden();v["declaredVersion"]=json!("1.2.3+build");v["packageVersion"]=json!("1.2.3+build");v["tag"]=json!("v1.2.3+build");
-        for a in v["artifacts"].as_array_mut().unwrap(){a["filename"]=json!(a["filename"].as_str().unwrap().replace("1.2.3","1.2.3+build"));}
-        v["artifacts"].as_array_mut().unwrap().reverse();let bytes=serde_json::to_vec(&v).unwrap();let mut d=published(&bytes);
+    fn stable_build_metadata_and_reordered_assets_remain_valid() {
+        let bytes=String::from_utf8(GOLD.to_vec()).unwrap().replace("1.2.3","1.2.3+build").into_bytes();let mut d=published(&bytes);
         let mut t=target();t.tag="v1.2.3+build".into();t.version="1.2.3+build".into();t.url.push_str("+build");d["tag_name"]=json!(t.tag);d["html_url"]=json!(t.url);
         for a in d["assets"].as_array_mut().unwrap(){a["name"]=json!(a["name"].as_str().unwrap().replace("1.2.3","1.2.3+build"));a["browser_download_url"]=json!(a["browser_download_url"].as_str().unwrap().replace("1.2.3","1.2.3+build"));}
-        assert!(inventory(&bytes,&t,&serde_json::from_value(d).unwrap()).is_ok());
+        let mut after=d.clone();after["assets"].as_array_mut().unwrap().reverse();let mut o=observation();o.releases=vec![t.clone()];o.status.latest_stable=Some(t);
+        let(out,_)=run_as("1.0.0","linux","x86_64",None,o,vec![response(d),raw(bytes),response(after)]);code(&out,"packageMetadataAvailable",0);
     }
 }

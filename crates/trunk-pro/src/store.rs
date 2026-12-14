@@ -282,29 +282,38 @@ pub fn get_response(url: &str, limit: u64, timeout: Duration) -> Result<HttpResp
 /// Planner metadata only. The caller must approve each Location before another
 /// request. Existing add-on/discovery redirect behavior is deliberately unchanged.
 pub(crate) fn get_metadata_response(url: &str, limit: u64, timeout: Duration) -> Result<HttpResponse, String> {
-    // The only HTTP exception is a loopback unit fixture; production always
-    // requires HTTPS in addition to the planner's destination checks.
-    let fixture = cfg!(test) && url.starts_with("http://127.0.0.1:");
-    let agent: ureq::Agent = ureq::Agent::config_builder().https_only(!fixture).timeout_global(Some(timeout)).http_status_as_error(false).max_redirects(0)
-        .user_agent(concat!("trunk-pro/", env!("CARGO_PKG_VERSION"))).build().into();
-    let accept = if url.starts_with("https://api.github.com/") && !url.contains("/releases/assets/") { "application/vnd.github+json" } else { "application/octet-stream" };
-    let r = agent.get(url).header("Accept", accept).call().map_err(|_| "Could not read release metadata.".to_string())?;
-    read_response(r, limit)
+    read_response(release_response(url, timeout, None)?, limit)
 }
 
-fn read_response(mut r: ureq::http::Response<ureq::Body>, limit: u64) -> Result<HttpResponse, String> {
+/// Same TLS and no-follow policy for metadata and streaming release assets.
+/// Add-on download behavior remains on request(), above.
+pub(crate) fn release_response(url: &str, timeout: Duration, per_read: Option<Duration>) -> Result<ureq::http::Response<ureq::Body>, String> {
+    // Loopback HTTP exists only for compiled unit fixtures, never a CLI override.
+    let fixture = cfg!(test) && url.starts_with("http://127.0.0.1:");
+    let agent: ureq::Agent = ureq::Agent::config_builder().https_only(!fixture).timeout_global(Some(timeout)).timeout_per_read(per_read).timeout_per_write(per_read)
+        .timeout_resolve(Some(Duration::from_secs(20))).timeout_connect(Some(Duration::from_secs(20))).timeout_recv_response(Some(Duration::from_secs(20)))
+        .http_status_as_error(false).max_redirects(0).user_agent(concat!("trunk-pro/", env!("CARGO_PKG_VERSION"))).build().into();
+    let accept = if url.starts_with("https://api.github.com/") && !url.contains("/releases/assets/") { "application/vnd.github+json" } else { "application/octet-stream" };
+    agent.get(url).header("Accept", accept).header("Accept-Encoding", "identity").call().map_err(|_| "Could not read release data.".to_string())
+}
+
+pub(crate) fn response_head(r: &ureq::http::Response<ureq::Body>) -> HttpResponse {
     let mut headers = BTreeMap::new();
     for name in ["link", "retry-after", "x-ratelimit-remaining", "x-ratelimit-reset", "location"] {
         let values: Vec<_> = r.headers().get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
         if !values.is_empty() { headers.insert(name.to_string(), values.join(", ")); }
     }
-    let status = r.status().as_u16();
+    HttpResponse { status: r.status().as_u16(), headers, body: Vec::new(), body_complete: false }
+}
+
+fn read_response(mut r: ureq::http::Response<ureq::Body>, limit: u64) -> Result<HttpResponse, String> {
+    let mut response = response_head(&r);
     // Even a truncated/timed-out error body must not discard Retry-After or
     // exhausted-quota headers. An unreadable successful body is never JSON [].
     let read = r.body_mut().with_config().limit(limit).read_to_vec();
-    let body_complete = read.is_ok();
-    let body = read.unwrap_or_default();
-    Ok(HttpResponse { status, headers, body, body_complete })
+    response.body_complete = read.is_ok();
+    response.body = read.unwrap_or_default();
+    Ok(response)
 }
 
 /// GET `url`: its body, at most `limit` bytes. Keep add-on callers' HTTP-error
@@ -760,4 +769,23 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(d.join("pager/x")).unwrap(), "2");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "the old copy is gone");
     }
+    #[test]
+    fn release_response_streams_without_following_and_bounds_each_read() {
+        use std::net::TcpListener;
+        use std::io::{Read,Write};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
+        let server=std::thread::spawn(move|| {let(mut socket,_)=listener.accept().unwrap();let mut request=[0;4096];let _=socket.read(&mut request);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 131072\r\nConnection: close\r\n\r\n").unwrap();
+            for _ in 0..2 {socket.write_all(&[42;65536]).unwrap();}
+        });
+        let r=release_response(&format!("http://{address}/archive"),Duration::from_secs(5),Some(Duration::from_secs(1))).unwrap();
+        assert_eq!(response_head(&r).status,200);let mut data=Vec::new();r.into_body().into_reader().read_to_end(&mut data).unwrap();assert_eq!(data,vec![42;131072]);server.join().unwrap();
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
+        let server=std::thread::spawn(move|| {let(mut socket,_)=listener.accept().unwrap();let mut request=[0;4096];let _=socket.read(&mut request);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n").unwrap();std::thread::sleep(Duration::from_millis(250));
+        });
+        let r=release_response(&format!("http://{address}/stalled"),Duration::from_secs(5),Some(Duration::from_millis(50))).unwrap();
+        assert!(r.into_body().into_reader().read_to_end(&mut Vec::new()).is_err());server.join().unwrap();
+    }
+
 }

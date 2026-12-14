@@ -1,106 +1,134 @@
-# Read-only application update planning
+# Application package planning and verified downloads
 
-`trunk-pro update plan [--version VERSION] [--json]` inspects a stable application
-release and its published package inventory. It does not contact a running recorder,
-open its config, start radios, read its database/plugins, download a package archive,
-or change files/services. The invoked executable's declared version is not proof
-that an official release package is installed.
+`trunk-pro update plan [--version VERSION] [--json]` inspects a stable release,
+its selected package asset and `SHA256SUMS`. It is read-only: no archive request,
+recorder/config/database access or file changes.
 
-The command shares stable discovery with [`update check`](../command-line.md#update-check):
-complete bounded pagination, strict SemVer, no drafts/prereleases, the same HTTP
-error classification and retry headers. Its state is per invocation. It does not
-refresh or replace a separate recorder's cache. Platform consumers can obtain a
-coherent immutable observation of the check and catalogue without using dashboard
-messages or triggering a network request.
+`trunk-pro update download [--version VERSION] --output DIR [--json]` explicitly
+downloads that package into an **existing, caller-selected staging directory**.
+It does not unpack, execute, install or restart anything. Use a directory you own
+and keep other writers out. No default destination, overwrite option, repository
+URL override or GitHub credential is required.
+
+Both commands use the same immutable complete release observation and resolver.
+They operate on the invoked executable's declared version, which does not prove
+an official package is installed, and do not change a running recorder's cache.
 
 ## Target and package selection
 
-The default target is the highest stable SemVer precedence. Multiple release IDs
-at that precedence produce `targetAmbiguous`; the checker's existing display
-selection remains unchanged. `--version` requests an exact stable SemVer, including
-build metadata when present; one leading `v` is accepted. Duplicate releases for
-that exact version remain ambiguous. A missing explicit target is an error.
+Default selection uses the greatest stable SemVer precedence, excluding drafts
+and prereleases. Multiple release IDs at that precedence are ambiguous.
+`--version` selects an exact stable SemVer (including build metadata); one leading
+`v` is accepted. Duplicate exact versions remain ambiguous. Missing explicit
+versions are errors. Matching/ahead declared versions produce `noUpgrade` without
+package requests unless an explicit version is supplied. Inspecting/downloading
+an explicit older target does not establish downgrade or installation support.
 
-A matching/ahead declared version produces `noUpgrade` without fetching package
-metadata. An explicit matching/older target can be inspected, with `matching` or
-`downgrade` comparison; this is not downgrade support. An invalid declared version
-has `unknown` comparison. Unsupported OS/architecture mappings remain explicit.
+The CLI selects its native CLI archive: Linux x86_64/aarch64 (including supported
+64-bit Raspberry Pi), Windows x86_64, or macOS universal CLI for Intel/Apple silicon.
+The shared resolver distinguishes macOS app DMGs and standalone browser archives;
+it does not infer an app bundle from the host OS or expose speculative CLI options.
+These mappings are not installation adapters. Docker images require their own
+image/deployment-owner verification and are never treated as package archives.
 
-Native CLI mappings are Linux x86_64/aarch64, Windows x86_64 and macOS universal
-CLI (x86_64/aarch64). The macOS app and browser entries are validated as part of the
-inventory but never selected as native CLI packages. Container/package-manager
-ownership, permissions, migrations and installed compatibility are not assessed.
+Only the selected package must exist. Adding/removing an unrelated platform asset
+does not invalidate it. The planner does not require `release-inventory.json`,
+a fixed count of platforms or a new release-publishing workflow.
 
-## Inventory and trust
+## Checksums and source observations
 
-The v1 `release-inventory.json` contract records `schemaVersion`, `repository`,
-`sourceCommit`, `declaredVersion`, `packageVersion`, `tag`, `channel` and six
-`artifacts`. Each artifact has `id`, `runtime`, `platform`, `architectures`,
-`format`, `filename`, positive integer `size` and lowercase `sha256`. A mapping
-`id` such as `linux-x86_64` is distinct from GitHub's numeric release-asset ID.
-The inventory producer is an independent contribution; legacy releases can lack
-it and checking/reviewing them continues to work.
+The selected filename must match one uploaded GitHub asset and one exact record
+in `SHA256SUMS`. Checksums use GNU sha256sum text/binary records: 64 hex digits,
+a space, a space or `*`, then a flat ASCII filename. CRLF is accepted; blank lines
+are ignored. Malformed records, duplicate filenames (even identical duplicates),
+paths, device names and missing selected records fail closed. Optional GitHub
+SHA-256 asset digests must agree with fetched checksum bytes/selected checksum.
 
-The planner requires the exact known v1 fields/mappings and stable version/tag
-relationships. It binds inventory bytes to the observed inventory asset's size
-and optional GitHub digest, and each package record to one uploaded release asset
-with the expected filename, size and optional digest. All six records must agree.
-It re-reads release metadata before exposing a selected package and rejects an
-observed identity/asset change. These reads are not a transaction or a lock on
-future upstream assets; a downloader must revalidate independently.
+Release ID/tag/eligibility/publication identity, asset IDs, names, size, state,
+URLs, update times and optional digests are observed. The resolver re-reads the
+release before exposing a package, comparing the selected asset and checksum
+asset. The downloader revalidates those facts again after streaming the archive.
+Unrelated asset changes do not invalidate the selected pair. Observations are
+not locks or guarantees about future upstream state or later local file writes.
 
-`packageMetadataAvailable` means those published observations agree. JSON always
-reports `archiveBytesVerified: false`, `publisherAuthentication: "notEstablished"`,
+`packageMetadataAvailable` means published observations agree; archive bytes have
+not been checked. `archiveVerified` means actual downloaded size and SHA-256
+agree and source revalidation completed. Hashes are not signatures, independent
+publisher authentication, proof of installed provenance or compatibility checks.
+Both commands retain `publisherAuthentication: "notEstablished"`,
 `installedProvenance: "notEstablished"` and `compatibility: "notAssessed"`.
-`inventory.declaredSourceCommit` is an attributed build assertion, not a verified
-Git tag relationship or installed source identity. Hashes are not signatures or
-independent publisher authentication. There is no `safe`/`readyToInstall` result.
+There is no `safe` or `readyToInstall` claim.
 
-## Network and parser limits
+## Staging and cancellation
 
-Only the canonical public upstream GitHub repository is supported; there is no
-URL/repository override or credential requirement. Existing dependencies and TLS
-verification are reused. Discovery keeps its existing 60-second limit and disables
-redirects for this command. The subsequent metadata phase has one shared 30-second
-monotonic deadline, at most two release-detail reads and one inventory acquisition.
-There is no automatic retry loop. A successful response exhausting quota prevents
-another request before its retry time; error/cooldown messages omit fetched body
-text and temporary signed URLs.
+The downloader opens the selected output directory once. Directory-relative
+operations (`cap-std`, including the fixed cap-primitives 4.0.3 line) keep later
+writes within that opened directory if ambient paths/symlinks change. The selected
+root is explicit filesystem authority, not a sandbox for the whole application.
+The reported path is the requested destination; do not concurrently rename its
+ancestors. This does not prevent another actor with the same directory authority
+from changing a completed file; a future installer must verify it again.
 
-Release detail is capped at 1 MiB/1000 assets and inventory at 256 KiB. JSON rejects
-duplicate keys at every depth, trailing data, more than 16 levels or 32,768 values.
-V1 rejects unknown/missing fields, wrong types, non-integer/unsafe sizes, malformed
-hashes and ambiguous mappings. Missing nullable fields do not become implicit null.
-Only metadata is fetched. Inventory redirects permit at most three hops, with each
-Location checked **before** the next request: HTTPS, no credentials/fragment or
-backslash, the exact asset API/download URL or the exact GitHub release-assets
-host/path. Loops, other hosts and downgrades fail. Existing plugin/interface
-transport and install policy is unchanged.
+Bytes stream in 64 KiB chunks into an exclusive random `.trp-download-*`
+subdirectory (0700 directory/0600 file on Unix; inherited ACLs on Windows).
+After hash/size/source checks and file sync, a hard link publishes the expected
+filename without replacing any existing entry, including symlinks. Filesystems
+without hard-link support fail closed; there is no overwrite-prone fallback.
+The temporary link/directory are cleaned on completion or handled failure.
 
-## Output and exit status
+Ctrl-C/SIGTERM on Unix and Ctrl-C/Ctrl-Break on Windows request cancellation.
+Checks occur around reads, before revalidation and before publication; blocked
+network reads are bounded. Cleanup runs for handled cancellation. Hard kill,
+power loss, directory permission changes or filesystem failure can prevent cleanup
+and leave a private partial directory. No resume or crash-durable transaction is
+claimed. Partial bytes are never announced as verified. Once a verified file is
+published, cancellation does not undo it.
 
-Text and JSON use the same model. JSON has `schemaVersion: 1`, creation time,
-declared runtime/platform, the shared check and snapshot, selected target,
-comparison, assessment, observed inventory/package facts, retry time and exit code.
-Handled failures remain JSON-readable with `--json`.
+## Limits and transport
+
+The canonical public upstream HTTPS repository is fixed. The existing TLS/HTTP
+stack is reused with automatic redirects disabled for this path. Each redirect is
+checked before the next request: exact selected API/download URL or GitHub's exact
+release-assets host/path, HTTPS, no credentials/fragment/backslash, at most three
+hops, no loops. Signed redirect queries and remote error bodies are not printed.
+Plugin/interface update behavior is unchanged.
+
+Discovery keeps its 60-second deadline. Planning metadata shares 30 seconds;
+release JSON is at most 1 MiB/1000 assets and SHA256SUMS at most 256 KiB/1000
+records. JSON rejects duplicate keys, trailing data and excessive depth/node count.
+Acquisition, including its final source read, has 300 seconds, a 1 GiB archive cap
+and 10-second per-network-read timeout. Monotonic budget/cancellation checks surround
+I/O; they cannot interrupt an unresponsive filesystem syscall. No automatic retry loop bypasses quota
+headers. Retry-After/exhausted-quota lower bounds retain the shared minimum wait.
+A successful metadata response that exhausts quota can produce a valid plan with
+a retry time; acquisition waits for a later invocation rather than bypassing it.
+
+## Output and exits
+
+Text and JSON share one model. The new JSON schema version is **2**: `checksums`
+replaces the former inventory observation, and `stagedPath` reports the explicit
+output when complete. `archiveBytesVerified` is true only on successful acquisition.
+Handled failures produce JSON with `--json`, an assessment, retry time where known
+and an exit code. Network checks happen only after argument/output validation.
 
 | Exit | Meaning |
 |---|---|
-| 0 | Diagnostic completed, including available metadata, legacy missing/unsupported inventory, unsupported platform or no upgrade. This never authorizes installation. |
-| 1 | Retrieval/rate-limit/deadline/validation/source-change/stale-observation failure, or ambiguous default target. |
-| 2 | Invalid arguments/requested version, absent explicit target or ambiguous explicit target. |
+| 0 | Plan diagnostic completed, or download verified and staged. Planning can report missing checksums/package, unsupported platform or no newer version. |
+| 1 | Retrieval, rate limit, deadline, validation, source change, staging failure or no downloadable package. |
+| 2 | Invalid arguments/version or absent/ambiguous explicit target. |
+| 130 | Catchable cancellation before publication. |
 
-## Offline tests
+## Verification and future scope
 
-`update_plan.rs` uses a producer-generated synthetic v1 fixture and injected
-responses/clocks: native mappings, legacy/unsupported/invalid metadata, duplicate
-keys/types/identities, response/depth/node limits, hostile redirects, source
-replacement, deadlines, quota/cooldown handling, exact target ambiguity and unknown
-provenance. A request spy allows metadata requests only; no archive is fetched.
-Shared checker tests verify coherent cache-only immutable observations under
-concurrent readers and failure/replacement. A loopback transport test verifies
-Location is returned without following it. `tests/update_plan_cli.rs` exercises
-real executable argument errors, structured failure JSON, help and version.
+Offline fixtures exercise selected-only platform mappings, stable ambiguity,
+malformed/duplicate checksums and JSON, source replacement, digest conflicts,
+redirect spies, deadline/quota rules and honest trust states. Acquisition tests
+cover streamed corruption/length errors, read/write failures, cancellation,
+source recheck, no-clobber races, symlinks and directory-relative writes. Loopback
+transport checks verify actual streaming and no automatic redirect follow.
+Real CLI tests cover help/version, argument errors and structured failures without
+a running recorder or network fixture override.
 
-Later contributions own archive verification/staging, installation ownership,
-backup/drain/apply/migration/recovery, durable operations and dashboard workflows.
+Installation ownership, unprivileged workers, backup/drain/apply/migration,
+platform-specific recovery, Docker/static deployment integration and dashboard
+operation workflows remain later work within the complete updater design.

@@ -33,7 +33,8 @@ tools. Most people only ever run `trunk-pro` with no arguments and do the rest i
 | [`tune`](#tune) | Find a radio's best gain on a recorder that is recording |
 | [`tool …`](#tool) | Diagnostics: one channel's decode, scans, re-vocoding; [developer tools](developer/tools.md) too |
 | [`update check`](#update-check) | Check stable application releases without installing |
-| [`update plan`](#update-plan) | Inspect stable package inventory and explicit unknowns, without downloading/installing |
+| [`update plan`](#update-plan) | Inspect stable package checksums and unknowns, without downloading/installing |
+| [`update download`](#update-download) | Verify and stage an archive in an explicitly selected directory; no installation |
 | [`plugin …`](#plugin) | Find, install, update, remove and test plugins |
 | [`interface …`](#interface) | Find, install, update and remove interfaces, or add a folder of your own |
 | [`access …`](#access) | Signing in: users and their access tokens, and turning it on or off |
@@ -637,21 +638,43 @@ trunk-pro update plan [--version VERSION] [--json]
 Read-only stable package planning for the invoked binary's declared version and
 runtime OS/architecture. The default target is the highest unambiguous stable
 version; `--version` requests an exact stable version (one leading `v` is accepted).
-It shares complete discovery with `update check`, then validates published v1
-inventory and asset metadata. No recorder config, database, radios or running
-service are opened, and no package archive is downloaded or installed.
+It shares complete discovery with `update check`, then validates the selected
+asset against `SHA256SUMS`. Unrelated platforms need not be present. No config,
+database, radios or running recorder are opened; no archive is downloaded.
 
 A matching/ahead version reports no upgrade; explicitly inspecting an older
-release does not authorize a downgrade. Legacy missing inventory and unsupported
-platform/schema are explicit diagnostics. Available metadata does not establish
-archive bytes, publisher authentication, installed provenance or compatibility.
+release does not authorize a downgrade. Missing packages/checksums and unsupported
+platforms are explicit diagnostics. Metadata does not establish archive bytes,
+publisher authentication, installed provenance or compatibility.
 
-`--json` reports the same assessment and facts as text, including check/snapshot,
-asset IDs, published size/SHA-256, retry time and exit code. Exit0 means diagnostic
-completion (including honest unknowns);1 means retrieval/validation failure;
-2 means invalid arguments or absent/ambiguous explicit target. A zero exit never
-means ready to install. See [Update planning](developer/update-planning.md) for
-the contract, bounds, trust model and precise diagnostic behavior.
+Text and JSON report the same assessment, check/snapshot, asset IDs, size/hash,
+retry time and exit code. JSON schema version2 replaces the earlier inventory
+observation with `checksums`. Exit0 means diagnostic completion;1 is a retrieval
+or validation failure;2 is an invalid request or absent/ambiguous explicit target.
+A zero exit never means ready to install.
+
+## update download
+
+```bash
+mkdir -p ./update-staging
+trunk-pro update download --output ./update-staging [--version VERSION] [--json]
+```
+
+Explicitly download the same selected native CLI archive into an existing directory
+you choose. Actual size/SHA-256 and release source observations must agree before
+the expected filename is published without overwrite. Existing files/symlinks are
+preserved. Bytes stream into private temporary staging, cleaned on handled failure
+or cancellation. Ctrl-C (and SIGTERM on Unix) cancels; a hard kill/power failure can
+leave a private partial directory. Filesystems without hard links fail closed.
+
+Success reports `archiveVerified`, `archiveBytesVerified: true` and `stagedPath`;
+nothing is unpacked, executed, installed or restarted. The invoked binary, running
+recorder and its settings/data remain untouched. The published hash is not a
+signature, installed provenance or compatibility assessment. Later consumers must
+verify staged bytes again. JSON failures remain structured; exit1 means failed
+acquisition/no package,2 means invalid request,130 means catchable cancellation.
+See [Update planning and downloads](developer/update-planning.md) for bounds,
+platform mappings, trust and filesystem/cancellation limitations.
 
 ## plugin
 

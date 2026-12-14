@@ -50,6 +50,9 @@ symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "w
 # HTTPS (tls.rs): over the rustls (and ring) ureq has, pure Rust, no OpenSSL.
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 sha2 = "0.11"
+# Directory-relative, race-resistant application download staging on Unix/Windows.
+# >=4.0.3 includes the cap-primitives trailing-slash sandbox fix.
+cap-std = "4.0.3"
 # Signing browsers' sessions (access.rs): the version trunk-app has.
 hmac = "0.13"
 # Passkeys (access/passkey.rs): WebAuthn's checks, over RustCrypto (no OpenSSL, no C).

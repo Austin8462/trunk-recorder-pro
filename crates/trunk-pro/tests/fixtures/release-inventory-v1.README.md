@@ -1,3 +1,5 @@
+Historical producer fixture retained for provenance. The current application resolver uses `update-SHA256SUMS`, not this inventory contract.
+
 # Synthetic release inventory fixture
 
 Generated with `scripts/release_inventory.py` at producer commit
