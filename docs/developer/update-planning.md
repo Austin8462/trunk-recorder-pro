@@ -132,3 +132,59 @@ a running recorder or network fixture override.
 Installation ownership, unprivileged workers, backup/drain/apply/migration,
 platform-specific recovery, Docker/static deployment integration and dashboard
 operation workflows remain later work within the complete updater design.
+
+## Internal preparation and transaction foundations
+
+The future installer has internal preparation/recovery components; they add no
+public command, install button, target enrollment or supported installation path.
+The commands above keep their existing read-only/download-only behavior.
+
+`update_prepare.rs` consumes the selected internal plan, not a diagnostic JSON
+file as authority. It snapshots the staged archive while rechecking its size and
+SHA-256, then checks the complete private snapshot before extracting only
+`trunk-pro`. A second pass verifies the same executable digest. Linux x86-64 and
+ARM64 package layouts are recognized; this does not establish ARM execution.
+Package scripts, service files and host setup are never executed or installed.
+
+Preparation allows one exact package root and flat regular files. It rejects
+path escapes/aliases, backslashes, duplicate or case-conflicting names, links,
+devices, sparse files and GNU/PAX extension entries. Unsupported layouts fail
+explicitly. Both passes bound entry counts (128), each file (1 GiB), total
+regular-file bytes (2 GiB), decompressed headers/padding (an additional 1 MiB),
+time (300 seconds) and cancellation. Gzip trailers and concatenated members are
+checked rather than trusting the first tar end marker. Output stays in a private
+random directory: Unix mode 0700, candidate mode 0600. Archive ownership and
+special permission bits are not restored. Drop attempts cleanup; hard kills,
+power loss and filesystem errors can leave private preparation files.
+
+`update_transaction.rs` separates versioned records/recovery decisions from the
+Linux filesystem store. In an explicitly granted trusted directory, it retains
+verified `old` and `new` copies, one stable per-target OS lock inode and up to
+eight append-only records (16 KiB each). Each record binds selected release/asset,
+archive/executable hashes, previous executable and preceding record digest.
+Intent and completion are separate durable steps; file and directory sync errors
+are failures. The record chain detects accidental damage; it is not a signature
+or protection against an actor who can rewrite this trusted directory.
+
+Restart reconciliation checks actual file hashes. It distinguishes ready,
+switch completed but not recorded, candidate awaiting application validation,
+restore pending, restored and manual recovery. Missing/changed files, malformed
+or incomplete records, unknown schemas, gaps or chain conflicts fail closed.
+An incomplete new record never overwrites the last good record. Existing
+transactions are not overwritten or pruned by this milestone. A stable lock is
+never unlinked on release; the OS releases it even after abrupt process exit.
+
+Only the disposable Linux test adapter performs file replacement. It uses the
+real preparer/store and synthetic non-executed bytes. It is not a working recorder
+installer: there is no data backup/restore, migration transaction, recorder
+shutdown acknowledgement, surviving worker enrollment, restart or health check.
+A file swap or old executable restoration does not establish safe application
+recovery after shared-data migrations. Tests of sync boundaries/abrupt process
+exit are not physical power-loss certification. Directory-sync support is
+Linux-specific; other adapters require their own tested filesystem semantics.
+
+All roots must be trusted and kept free of concurrent non-cooperating writers.
+Directory capabilities preserve authority through ambient path replacement, but
+are not a sandbox against the same OS user. No root helper, permission weakening,
+Docker socket, static-host authority or existing installation migration is added.
+Actual Linux apply and Windows/macOS/Docker/browser acceptance remain later gates.

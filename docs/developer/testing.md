@@ -74,6 +74,16 @@ No GitHub token or running recorder is required. The old producer inventory fixt
 is retained as historical evidence, not a required package contract. See
 [Update planning and downloads](update-planning.md).
 
+Internal preparation tests in `update_prepare.rs` consume a shared offline plan and
+synthetic tar/gzip packages, never executable scripts: byte re-verification, path/
+link/extension/duplicate rejection, bounds, cancellation, gzip trailer checks,
+write failures, permission denial and cleanup. Linux transaction tests consume
+those actual candidates and the real record store. They cover switch/restore
+interruption points, abrupt test-child exit without Drop, target-lock contention,
+ambient directory replacement, corrupt/gapped records, target drift and failed
+append refusal. All replacements use disposable non-executed bytes. These are
+not recorder/database recovery, physical power-loss or non-Linux apply tests.
+
 ### The call store on PostgreSQL
 
 The call store's tests run on SQLite always, and on PostgreSQL too when `TRP_PG_URL` names a

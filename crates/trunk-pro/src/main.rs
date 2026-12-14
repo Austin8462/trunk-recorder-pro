@@ -125,6 +125,8 @@ mod monitor;
 mod release_check;
 mod update_plan;
 mod update_download;
+mod update_prepare;
+mod update_transaction;
 mod nxdntool;
 mod p25synth;
 mod paths;

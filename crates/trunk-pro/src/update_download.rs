@@ -120,7 +120,7 @@ fn checkpoint(stop: &AtomicBool, elapsed: Duration) -> Result<Duration, Fault> {
 
 /// Reader injection keeps failures (including late corruption and cancellation)
 /// deterministic without an archive server or a credential-bearing fixture URL.
-fn copy_verified(reader: &mut dyn Read, writer: &mut dyn Write, size: u64, sha: &str, stop: &AtomicBool, elapsed: &dyn Fn() -> Duration) -> Result<(), Fault> {
+pub(crate) fn copy_verified(reader: &mut dyn Read, writer: &mut dyn Write, size: u64, sha: &str, stop: &AtomicBool, elapsed: &dyn Fn() -> Duration) -> Result<(), Fault> {
     if size == 0 || size > MAX_ARCHIVE { return Err(fault("invalidMetadata", "Archive size exceeds the acquisition limit.", 1)); }
     let mut sum = Sha256::new(); let mut total = 0u64; let mut buffer = [0u8; CHUNK];
     loop {

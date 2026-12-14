@@ -49,7 +49,7 @@ pub(crate) struct Plan {
     architecture: String,
     check: Option<Status>,
     snapshot_id: Option<String>,
-    target: Option<StableRelease>,
+    pub(crate) target: Option<StableRelease>,
     comparison: &'static str,
     assessment: Assessment,
     checksums: Option<ChecksumSource>,

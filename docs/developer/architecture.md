@@ -2146,6 +2146,7 @@ greeting. Secrets are 32 random bytes (`trp_` + hex), stored as SHA-256; `create
 | Plugin host | `trunk-pro/src/plugins/` |
 | Application release discovery | `trunk-pro/src/release_check.rs` (strict stable selection, bounded catalogue/notes, coherent snapshots, cached reads, check status and coalescing; CLI and monitor share it), `store.rs` (bounded HTTP transport) |
 | Application package planning and acquisition | `trunk-pro/src/update_plan.rs` (stable target/selected asset/checksums, immutable source facts and unknowns), `update_download.rs` (explicit bounded streaming, directory-relative staging and verification; no unpack/install), observations in `release_check.rs`, no-follow transport in `store.rs` |
+| Internal application update preparation/recovery | `trunk-pro/src/update_prepare.rs` (verified Linux candidate extraction), `update_transaction.rs` (bounded operation records and conservative recovery; Linux storage). No public apply command; only disposable tests replace files. See [update planning](update-planning.md#internal-preparation-and-transaction-foundations). |
 | Stores (plugins and interfaces) | `trunk-pro/src/store.rs`, `plugins/store.rs`, `interfaces/` |
 | Plugin protocol and SDK | `trunk-recorder-plugin/src/` |
 | Config in the UI, Trunk Recorder import | `web/src/config.ts`, `web/src/Setup.tsx`; the rules it applies are the recorder's, as WebAssembly: `trunk-web/src/rules.rs` → `web/src/rules.ts` |
