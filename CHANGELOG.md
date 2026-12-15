@@ -5,6 +5,13 @@ under `## [<version>]` when the tag `v<version>` is pushed).
 
 ## [Unreleased]
 
+- **Airspy / HydraSDR shutdown:** keep receiver-off before cancelling USB reads, and drain
+  cancelled completions across empty polls for up to two seconds. Incomplete cleanup and worker
+  failures are reported rather than treating a joined reader as a clean stop. Debug logs show
+  receiver-mode timing, drain counts and joins;
+  halt-clear and close failures are warnings. This does not change decoding or guarantee recovery
+  from a radio or USB controller that has stopped responding.
+
 ## [0.7.2] — 2026-12-13
 
 An interface release. Headings and figures read in order of importance; Talkgroups recorded has a picker that

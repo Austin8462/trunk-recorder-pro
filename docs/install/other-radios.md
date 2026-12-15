@@ -129,6 +129,12 @@ back to WinUSB. `trunk-pro devices` shows `Airspy: built in`. If an Airspy misbe
   (0–15) yourself. With **Each stage**, **AGC** hands the LNA and mixer to the Airspy's AGC.
 - **Bias-T**: powers an LNA through the antenna cable. Leave it off unless you have one.
 
+The built-in Airspy / HydraSDR driver waits for receiver-off before cancelling reads and gives
+cancelled transfers up to two seconds to drain. A cleanup timeout reports the number of unreaped
+transfers, and reports worker failures too. Debug logs show receiver-mode timing, cancellation
+and worker joins.
+This is a shutdown diagnostic, not confirmation that a stuck radio or USB controller recovered.
+
 ### HydraSDR
 
 A **HydraSDR** source is driven directly over USB too, by the same built-in driver as an Airspy: nothing to install. The Linux udev rule covers it, and on Windows it uses the WinUSB driver it binds by itself (a Zadig libusbK or libusb-win32 driver can't be opened: switch it back to WinUSB). `trunk-pro devices` shows `HydraSDR: built in`. The RFOne support hasn't been tested on real hardware by us yet: if it misbehaves, please [open an issue](https://github.com/TrunkRecorder/trunk-recorder-pro/issues).

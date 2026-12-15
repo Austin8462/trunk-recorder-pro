@@ -19,6 +19,15 @@
 > - **Receiver off before cancelling reads**: a stop halts sample delivery and resubmission.
 >   The reader retains its USB endpoint and waits for receiver-off to return before cancelling
 >   and draining outstanding transfers, even if the control request fails.
+> - **Cancellation has a two-second drain budget**, continuing after empty completion polls.
+>   A timeout reports how many transfers have not been reaped; reader errors and worker panics
+>   reach `stop_rx` and prevent restarting that same `Device`. Close it instead. Both workers
+>   are joined even if one fails. Receiver-mode timing, cancellation counts and worker joins
+>   are debug logs; incomplete cleanup, halt-clear and close failures are warnings. The budget
+>   bounds cancellation polling, not a user callback's time to return.
+>   nusb retains unfinished transfers' buffers and interface references until completion;
+>   dropping a timed-out endpoint is not a claim that USB shutdown completed. These paths have
+>   synthetic tests, not proof of recovery on any particular radio or virtual USB controller.
 > - **Listing and opening by serial read what the operating system already knows** (the USB
 >   serial string), without opening each radio: one that's streaming is listed, and isn't
 >   disturbed. The descriptor is read from the device only when the system gave none.

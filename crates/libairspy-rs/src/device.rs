@@ -648,16 +648,16 @@ impl Drop for Device {
     fn drop(&mut self) {
         // airspy_close stops streaming before airspy_open_exit releases
         // interface 0. release_interface is a no-op for the nusb
-        // transport — dropping the Arc'd Interface (with this Device)
-        // releases the claim and closes the handle.
-        // (Said: a receiver left on goes on streaming until the next
-        // open switches it off. Not for one that was unplugged.)
+        // transport. Dropping this Device releases its interface reference;
+        // unfinished nusb transfers can retain the claim until completion.
         match self.stop_rx() {
             Ok(()) => {}
-            Err(e) if e.is_disconnected() => {}
-            Err(e) => log::warn!("airspy: the receiver couldn't be switched off as it closed ({e})"),
+            Err(err) if err.is_disconnected() => {}
+            Err(err) => log::warn!("airspy: stop during close failed: {err}"),
         }
-        let _ = self.handle.release_interface(USB_INTERFACE);
+        if let Err(err) = self.handle.release_interface(USB_INTERFACE) {
+            log::warn!("airspy: interface release during close failed: {err}");
+        }
     }
 }
 

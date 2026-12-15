@@ -302,12 +302,14 @@ impl StreamShared {
     }
 
     /// Stop was published with the receiver-off lock held. Wait for the
-    /// control transfer to return before touching the outstanding reads.
-    pub(crate) fn finish_reading(&self, cancel_and_drain: impl FnOnce()) {
+    /// control transfer to return before touching the outstanding reads. Publish
+    /// the stopped state even when cleanup returns an error, then pass it back.
+    pub(crate) fn finish_reading<T>(&self, cancel_and_drain: impl FnOnce() -> T) -> T {
         drop(self.receiver_off.lock());
-        cancel_and_drain();
+        let result = cancel_and_drain();
         self.streaming.store(false, Ordering::SeqCst);
         self.queue.shutdown();
+        result
     }
 }
 
@@ -351,11 +353,38 @@ pub(crate) fn run_consumer(
 /// Worker-thread handles held by a streaming [`Device`].
 pub(crate) struct StreamWorkers {
     pub(crate) shared: Arc<StreamShared>,
-    reader: Option<JoinHandle<()>>,
+    reader: Option<JoinHandle<Result<()>>>,
     /// The thread running the callback; none for a polled stream.
     consumer: Option<JoinHandle<()>>,
     /// A polled stream's converter state ([`Device::start_rx_polled`]).
     polled: Option<Polled>,
+    /// A joined worker failed: this Device must be closed, not restarted
+    /// under the assumption that joining proved USB quiescence.
+    failed: bool,
+}
+
+impl StreamWorkers {
+    /// Join both workers even when the first fails. A reader's cancellation
+    /// error must reach stop/restart callers instead of being lost in `join`.
+    fn join(&mut self) -> Result<()> {
+        let started = Instant::now();
+        let reader = self.reader.take().map_or(Ok(()), |t| {
+            t.join().unwrap_or(Err(Error::Thread))
+        });
+        let consumer = self.consumer.take().map_or(Ok(()), |t| {
+            t.join().map_err(|_| Error::Thread)
+        });
+        if let Err(err) = &reader { log::warn!("airspy: reader cleanup failed: {err}"); }
+        if let Err(err) = &consumer { log::warn!("airspy: consumer cleanup failed: {err}"); }
+        let result = reader.and(consumer);
+        self.failed |= result.is_err();
+        log::debug!("airspy: workers joined in {:?}; cleanup failed: {}", started.elapsed(), self.failed);
+        if self.failed && result.is_ok() {
+            Err(Error::StreamingThread)
+        } else {
+            result
+        }
+    }
 }
 
 /// What [`Device::recv`] converts with: the sample type and packing
@@ -372,21 +401,26 @@ impl Device {
     pub(crate) fn set_receiver_mode(&self, mode: ReceiverMode) -> Result<()> {
         // airspy_set_receiver_mode sends no payload (NULL, 0).
         let payload: [u8; 0] = [];
-        let n = self.vendor_out(Command::ReceiverMode, mode as u16, NO_WINDEX, &payload)?;
-        if n != payload.len() {
+        let started = Instant::now();
+        log::debug!("airspy: receiver mode {mode:?} requested");
+        let result = self.vendor_out(Command::ReceiverMode, mode as u16, NO_WINDEX, &payload).and_then(|n| {
             // C: result != 0 → AIRSPY_ERROR_LIBUSB (an empty request
             // that reports transferred bytes is a protocol mismatch).
-            return Err(Error::TransferLengthMismatch {
-                expected: payload.len(),
-                actual: n,
-            });
+            if n == payload.len() { Ok(()) } else {
+                Err(Error::TransferLengthMismatch { expected: payload.len(), actual: n })
+            }
+        });
+        match &result {
+            Ok(()) => log::debug!("airspy: receiver mode {mode:?} completed in {:?}", started.elapsed()),
+            Err(err) => log::warn!("airspy: receiver mode {mode:?} failed after {:?}: {err}", started.elapsed()),
         }
-        Ok(())
+        result
     }
 
     /// Start streaming (`airspy_start_rx`): receiver off, clear the
     /// bulk endpoint halt, receiver on, then spawn the reader and
-    /// consumer threads. Returns [`Error::Busy`] while streaming.
+    /// consumer threads. Returns [`Error::Busy`] while streaming. After a
+    /// worker cleanup failure, close this Device rather than restarting it.
     ///
     /// The sample type and packing mode are latched here (see
     /// [`Device::set_sample_type`]); every sample type is supported.
@@ -437,6 +471,7 @@ impl Device {
             reader: Some(reader),
             consumer: Some(consumer),
             polled: None,
+            failed: false,
         }));
         Ok(())
     }
@@ -463,6 +498,7 @@ impl Device {
                 packing_enabled,
                 scratch,
             }),
+            failed: false,
         }));
         Ok(())
     }
@@ -522,19 +558,23 @@ impl Device {
         // commands, matching airspy_start_rx's order (OFF → clear_halt →
         // RX → threads) and resetting the host data toggle before the
         // reader claims the endpoint (issue #75, finding #3). C ignores
-        // clear_halt's result and so do we — a halt-clear failure must not
-        // block a start that would otherwise succeed.
+        // clear_halt's result; we log it but still allow a start that
+        // would otherwise succeed.
         //
         // An RFOne's is cleared after the receiver is on, "after firmware
         // has enabled it" (hydrasdr_generic_start_rx: OFF → RX →
         // clear_halt → threads); still before the reader claims it.
         let rfone = self.family() == Family::Rfone;
         if !rfone {
-            let _ = self.usb_handle().clear_halt(BULK_ENDPOINT);
+            if let Err(err) = self.usb_handle().clear_halt(BULK_ENDPOINT) {
+                log::warn!("airspy: could not clear bulk endpoint halt before start: {err}");
+            }
         }
         self.set_receiver_mode(ReceiverMode::Rx)?;
         if rfone {
-            let _ = self.usb_handle().clear_halt(BULK_ENDPOINT);
+            if let Err(err) = self.usb_handle().clear_halt(BULK_ENDPOINT) {
+                log::warn!("airspy: could not clear bulk endpoint halt before start: {err}");
+            }
         }
 
         let shared = Arc::new(StreamShared::new(SampleQueue::for_streaming(
@@ -558,7 +598,7 @@ impl Device {
         &self,
         shared: &Arc<StreamShared>,
         packing_enabled: bool,
-    ) -> std::io::Result<JoinHandle<()>> {
+    ) -> std::io::Result<JoinHandle<Result<()>>> {
         let reader_shared = Arc::clone(shared);
         let reader_handle = self.usb_handle_arc();
         let buffer_size = buffer_size_for(packing_enabled);
@@ -566,7 +606,7 @@ impl Device {
             .name("airspy-reader".into())
             .spawn(move || {
                 crate::priority::raise();
-                reader_handle.run_bulk_stream(BULK_ENDPOINT, &reader_shared, buffer_size);
+                reader_handle.run_bulk_stream(BULK_ENDPOINT, &reader_shared, buffer_size)
             })
     }
 
@@ -580,18 +620,17 @@ impl Device {
                 return Err(Error::Busy);
             }
             workers.shared.queue.shutdown();
-            if let Some(t) = workers.reader.take() {
-                let _ = t.join();
-            }
-            if let Some(t) = workers.consumer.take() {
-                let _ = t.join();
+            if let Err(err) = workers.join() {
+                self.set_stream_workers(Some(workers));
+                return Err(err);
             }
         }
         Ok(())
     }
 
     /// Stop streaming (`airspy_stop_rx`): request stop, switch the
-    /// receiver off, then join the worker threads.
+    /// receiver off, then join the worker threads. Returns a reader's
+    /// cancellation timeout or worker panic as well as receiver-off errors.
     ///
     /// Like C, the receiver-off command is sent even when no stream is
     /// running — `airspy_stop_rx` does so unconditionally, which also
@@ -606,15 +645,14 @@ impl Device {
         // kill_io_threads: clear flags, wake the consumer, join both.
         workers.shared.streaming.store(false, Ordering::SeqCst);
         workers.shared.queue.shutdown();
-        if let Some(t) = workers.reader.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = workers.consumer.take() {
-            let _ = t.join();
-        }
+        let workers_result = workers.join();
         workers.shared.stop_requested.store(false, Ordering::SeqCst);
+        if workers.failed {
+            self.set_stream_workers(Some(workers));
+        }
 
-        mode_result
+        // Preserve the receiver-off error while still joining every worker.
+        mode_result.and(workers_result)
     }
 
     /// `airspy_is_streaming`: true between a successful
@@ -630,6 +668,120 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
+
+    fn workers_with_reader(reader: impl FnOnce() -> Result<()> + Send + 'static) -> StreamWorkers {
+        StreamWorkers {
+            shared: Arc::new(StreamShared::new(SampleQueue::with_pool(1, 1, 4))),
+            reader: Some(std::thread::spawn(reader)),
+            consumer: None,
+            polled: None,
+            failed: false,
+        }
+    }
+
+    #[test]
+    fn stop_reports_cancellation_failure_and_still_joins_consumer() {
+        use crate::transport::mock::MockTransport;
+        let transport = Arc::new(MockTransport::default());
+        let mut device = Device::from_transport(transport as Arc<_>);
+        let mut workers = workers_with_reader(|| Err(Error::ShutdownTimeout { pending: 3 }));
+        let joined = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&joined);
+        workers.consumer = Some(std::thread::spawn(move || { observed.store(true, Ordering::SeqCst); }));
+        device.set_stream_workers(Some(workers));
+        assert!(matches!(device.stop_rx(), Err(Error::ShutdownTimeout { pending: 3 })));
+        assert!(joined.load(Ordering::SeqCst), "consumer must not be orphaned on reader error");
+        assert!(!device.is_streaming());
+        assert!(matches!(device.stop_rx(), Err(Error::StreamingThread)), "failure must remain latched");
+        assert!(matches!(device.start_rx_polled(), Err(Error::StreamingThread)), "failed Device cannot restart");
+    }
+
+    #[test]
+    fn restart_reports_prior_reader_failure_before_receiver_on() {
+        use crate::transport::mock::{MockTransport, wire};
+        let transport = Arc::new(MockTransport::default());
+        let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
+        device.set_stream_workers(Some(workers_with_reader(|| Err(Error::ShutdownTimeout { pending: 7 }))));
+        assert!(matches!(device.start_rx_polled(), Err(Error::ShutdownTimeout { pending: 7 })));
+        assert!(!transport.take_recorded().iter().any(|c| {
+            c.request == wire::RECEIVER_MODE && c.value == wire::RECEIVER_MODE_RX
+        }), "failed reader cleanup must be reported before a new RX command");
+        assert!(matches!(device.start_rx(|_| true), Err(Error::StreamingThread)), "repeated restart cannot lose the failure");
+    }
+
+    #[test]
+    fn reader_panic_is_reported_when_stopping() {
+        use crate::transport::mock::MockTransport;
+        let mut device = Device::from_transport(Arc::new(MockTransport::default()));
+        device.set_stream_workers(Some(workers_with_reader(|| panic!("synthetic reader failure"))));
+        assert!(matches!(device.stop_rx(), Err(Error::Thread)));
+    }
+
+    #[test]
+    fn consumer_panic_is_reported_when_stopping() {
+        use crate::transport::mock::MockTransport;
+        let mut device = Device::from_transport(Arc::new(MockTransport::default()));
+        let mut workers = workers_with_reader(|| Ok(()));
+        workers.consumer = Some(std::thread::spawn(|| panic!("synthetic consumer failure")));
+        device.set_stream_workers(Some(workers));
+        assert!(matches!(device.stop_rx(), Err(Error::Thread)));
+        assert!(matches!(device.start_rx_polled(), Err(Error::StreamingThread)));
+    }
+
+    #[test]
+    fn receiver_off_failure_still_joins_workers_and_keeps_cleanup_failure() {
+        use crate::transport::mock::MockTransport;
+        use nusb::transfer::TransferError;
+        let transport = Arc::new(MockTransport::default());
+        let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
+        let joined = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&joined);
+        device.set_stream_workers(Some(workers_with_reader(move || {
+            observed.store(true, Ordering::SeqCst);
+            Err(Error::ShutdownTimeout { pending: 2 })
+        })));
+        transport.script_writes(vec![Err(TransferError::Disconnected)]);
+        assert!(matches!(device.stop_rx(), Err(Error::Transfer(TransferError::Disconnected))));
+        assert!(joined.load(Ordering::SeqCst), "receiver-off failure must not skip the reader join");
+        assert!(matches!(device.start_rx_polled(), Err(Error::StreamingThread)));
+    }
+
+    #[test]
+    fn reader_finalization_returns_cleanup_failure_and_shuts_the_queue() {
+        let shared = StreamShared::new(SampleQueue::with_pool(1, 1, 4));
+        shared.streaming.store(true, Ordering::SeqCst);
+        let result = shared.finish_reading(|| Err::<(), _>(Error::ShutdownTimeout { pending: 2 }));
+        assert!(matches!(result, Err(Error::ShutdownTimeout { pending: 2 })));
+        assert!(!shared.running());
+        assert!(matches!(shared.queue.pop_filled_timeout(Duration::ZERO), Popped::Shutdown));
+    }
+
+    #[test]
+    fn reader_failure_does_not_let_stop_return_before_consumer_finishes() {
+        use crate::transport::mock::MockTransport;
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let mut device = Device::from_transport(Arc::new(MockTransport::default()));
+        let mut workers = workers_with_reader(|| Err(Error::ShutdownTimeout { pending: 3 }));
+        let (entered_tx, entered) = channel();
+        let (release, released) = channel();
+        let (stopped_tx, stopped) = channel();
+        let deadline = Duration::from_secs(2);
+        workers.consumer = Some(std::thread::spawn(move || {
+            entered_tx.send(()).expect("consumer entered");
+            released.recv_timeout(deadline).expect("release consumer");
+        }));
+        device.set_stream_workers(Some(workers));
+        entered.recv_timeout(deadline).expect("consumer waiting");
+        std::thread::scope(|scope| {
+            let stopping = scope.spawn(|| stopped_tx.send(device.stop_rx()).expect("stop result"));
+            let early = stopped.recv_timeout(Duration::from_millis(100));
+            release.send(()).expect("finish consumer");
+            assert!(matches!(early, Err(RecvTimeoutError::Timeout)), "stop returned before joining the consumer");
+            assert!(matches!(stopped.recv_timeout(deadline).expect("stop finished"), Err(Error::ShutdownTimeout { pending: 3 })));
+            stopping.join().expect("join stopping thread");
+        });
+        assert!(matches!(device.start_rx_polled(), Err(Error::StreamingThread)));
+    }
 
     #[test]
     fn constants_match_c() {

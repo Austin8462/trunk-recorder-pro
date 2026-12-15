@@ -29,9 +29,7 @@ pub enum Error {
     #[error("AIRSPY_ERROR_UNSUPPORTED (-12): operation unsupported")]
     Unsupported,
     /// `AIRSPY_ERROR_LIBUSB` (-1000), carrying an underlying `nusb`
-    /// device/enumeration error (open, claim, configuration). Clear-halt
-    /// goes through `Interface::control_out`, so its failures surface as
-    /// [`Error::Transfer`], not this variant.
+    /// device/enumeration error (open, claim, configuration, clear-halt).
     #[error("AIRSPY_ERROR_LIBUSB (-1000): {0}")]
     Usb(#[from] nusb::Error),
     /// `AIRSPY_ERROR_LIBUSB` (-1000), carrying an underlying `nusb`
@@ -64,6 +62,14 @@ pub enum Error {
     /// `AIRSPY_ERROR_STREAMING_THREAD_ERR` (-1002)
     #[error("AIRSPY_ERROR_STREAMING_THREAD_ERR (-1002): streaming thread failure")]
     StreamingThread,
+    /// The bulk reader reached its cancellation deadline with unreaped
+    /// transfers. nusb retains their storage until completion, but a joined
+    /// reader is not evidence of clean USB shutdown in this case.
+    #[error("AIRSPY_ERROR_STREAMING_THREAD_ERR (-1002): cancellation timed out with {pending} pending transfers")]
+    ShutdownTimeout {
+        /// Submitted transfers whose completions have not been reaped.
+        pending: usize,
+    },
     /// `AIRSPY_ERROR_STREAMING_STOPPED` (-1003)
     #[error("AIRSPY_ERROR_STREAMING_STOPPED (-1003): streaming stopped")]
     StreamingStopped,
@@ -91,7 +97,7 @@ impl Error {
             Self::Unsupported => -12,
             Self::Usb(_) | Self::Transfer(_) | Self::TransferLengthMismatch { .. } => -1000,
             Self::Thread => -1001,
-            Self::StreamingThread => -1002,
+            Self::StreamingThread | Self::ShutdownTimeout { .. } => -1002,
             Self::StreamingStopped => -1003,
             Self::Other => -9999,
         }
@@ -113,7 +119,7 @@ impl Error {
                 "AIRSPY_ERROR_LIBUSB"
             }
             Self::Thread => "AIRSPY_ERROR_THREAD",
-            Self::StreamingThread => "AIRSPY_ERROR_STREAMING_THREAD_ERR",
+            Self::StreamingThread | Self::ShutdownTimeout { .. } => "AIRSPY_ERROR_STREAMING_THREAD_ERR",
             Self::StreamingStopped => "AIRSPY_ERROR_STREAMING_STOPPED",
             Self::Other => "AIRSPY_ERROR_OTHER",
         }
@@ -190,6 +196,14 @@ mod tests {
         use nusb::transfer::TransferError;
         let err: Error = TransferError::Stall.into();
         assert!(matches!(err, Error::Transfer(TransferError::Stall)));
+    }
+
+    #[test]
+    fn shutdown_timeout_preserves_streaming_error_code_and_pending_count() {
+        let err = Error::ShutdownTimeout { pending: 15 };
+        assert_eq!(err.code(), -1002);
+        assert_eq!(err.name(), "AIRSPY_ERROR_STREAMING_THREAD_ERR");
+        assert!(err.to_string().contains("15 pending transfers"));
     }
 
     #[test]

@@ -18,11 +18,12 @@
 
 use core::time::Duration;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use nusb::MaybeFuture as _;
 use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Recipient, TransferError};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::stream::{EVENT_TIMEOUT, StreamShared, TRANSFER_COUNT};
 
 /// Stop the stream after this many consecutive non-fatal transfer errors
@@ -76,8 +77,9 @@ pub(crate) trait UsbTransport: Send + Sync + std::fmt::Debug {
     /// Run the whole bulk-streaming loop until `!shared.running()`,
     /// keeping [`TRANSFER_COUNT`] transfers in flight and pushing each
     /// completed `buffer_size`-byte buffer into `shared.queue`. On
-    /// return, `streaming` is cleared and the queue is shut down.
-    fn run_bulk_stream(&self, endpoint: u8, shared: &StreamShared, buffer_size: usize);
+    /// return, `streaming` is cleared and the queue is shut down. A failed
+    /// endpoint open or cancellation deadline is returned to the joining owner.
+    fn run_bulk_stream(&self, endpoint: u8, shared: &StreamShared, buffer_size: usize) -> Result<()>;
 
     /// `libusb_release_interface` (the close half of `airspy_open_exit`).
     /// nusb releases a claimed interface when the `Interface` drops, so
@@ -189,8 +191,8 @@ impl UsbTransport for NusbTransport {
         Ok(())
     }
 
-    fn run_bulk_stream(&self, endpoint: u8, shared: &StreamShared, buffer_size: usize) {
-        run_bulk_stream_impl(&self.interface, endpoint, shared, buffer_size);
+    fn run_bulk_stream(&self, endpoint: u8, shared: &StreamShared, buffer_size: usize) -> Result<()> {
+        run_bulk_stream_impl(&self.interface, endpoint, shared, buffer_size)
     }
 
     fn release_interface(&self, _iface: u8) -> Result<()> {
@@ -246,6 +248,56 @@ fn resubmit_or_stop(
     }
 }
 
+/// Cancellation is asynchronous. Give it several event polls, but never
+/// let a non-responsive backend hold `stop_rx` indefinitely.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The cancellation boundary used by the real endpoint and delayed-completion
+/// tests. Reaping a completion (of any status) releases one pending transfer;
+/// a client timeout does not. No data is delivered or resubmitted here.
+trait CancellationQueue {
+    fn cancel_all(&mut self);
+    fn pending(&self) -> usize;
+    fn wait_for_completion(&mut self, timeout: Duration);
+}
+
+impl CancellationQueue for nusb::Endpoint<Bulk, In> {
+    fn cancel_all(&mut self) { self.cancel_all(); }
+    fn pending(&self) -> usize { self.pending() }
+    fn wait_for_completion(&mut self, timeout: Duration) {
+        let _ = self.wait_next_complete(timeout);
+    }
+}
+
+fn drain_cancelled(
+    queue: &mut impl CancellationQueue,
+    timeout: Duration,
+    now: impl Fn() -> Instant,
+) -> Result<()> {
+    let started = now();
+    let initial = queue.pending();
+    let (mut polls, mut empty_polls) = (0usize, 0usize);
+    log::debug!("airspy: cancelling {initial} pending bulk transfers (budget {timeout:?})");
+    queue.cancel_all();
+    while queue.pending() > 0 {
+        let remaining = timeout.saturating_sub(now().saturating_duration_since(started));
+        if remaining.is_zero() {
+            let pending = queue.pending();
+            log::warn!("airspy: bulk cancellation timed out after {timeout:?}: {pending}/{initial} transfers pending ({polls} polls, {empty_polls} empty)");
+            // Dropping nusb's endpoint does not free active buffers: its
+            // abandoned transfers retain endpoint/interface ownership until
+            // completion. Do not report that as completed USB shutdown.
+            return Err(Error::ShutdownTimeout { pending });
+        }
+        let before = queue.pending();
+        queue.wait_for_completion(EVENT_TIMEOUT.min(remaining));
+        polls += 1;
+        empty_polls += usize::from(queue.pending() == before);
+    }
+    log::debug!("airspy: bulk cancellation drained {initial} transfers in {:?} ({polls} polls, {empty_polls} empty)", now().saturating_duration_since(started));
+    Ok(())
+}
+
 /// The nusb transfer-pool reader — `airspy.c`'s `transfer_threadproc` +
 /// `airspy_libusb_transfer_callback`, keeping [`TRANSFER_COUNT`]
 /// transfers in flight (sized by the caller from the packing mode) and
@@ -255,7 +307,7 @@ fn run_bulk_stream_impl(
     endpoint: u8,
     shared: &StreamShared,
     buffer_size: usize,
-) {
+) -> Result<()> {
     // Open the bulk-IN endpoint. A failure here can't stream anything,
     // so clear streaming and shut the queue down before returning.
     let mut ep = match interface.endpoint::<Bulk, In>(endpoint) {
@@ -264,7 +316,7 @@ fn run_bulk_stream_impl(
             log::warn!("airspy: failed to open bulk endpoint ({err}); stream not started");
             shared.streaming.store(false, Ordering::SeqCst);
             shared.queue.shutdown();
-            return;
+            return Err(err.into());
         }
     };
 
@@ -315,14 +367,7 @@ fn run_bulk_stream_impl(
     // so the endpoint and its buffers release cleanly before the
     // Endpoint drops. Cancelled completions in this drain phase are
     // expected and deliberately NOT counted as transient errors.
-    shared.finish_reading(|| {
-        ep.cancel_all();
-        while ep.pending() > 0 {
-            if ep.wait_next_complete(EVENT_TIMEOUT).is_none() {
-                break;
-            }
-        }
-    });
+    shared.finish_reading(|| drain_cancelled(&mut ep, CANCEL_TIMEOUT, Instant::now))
 }
 
 /// Handle one completed bulk transfer: hand a full `buffer_size` buffer to
@@ -644,7 +689,7 @@ pub(crate) mod mock {
             Ok(())
         }
 
-        fn run_bulk_stream(&self, endpoint: u8, shared: &StreamShared, buffer_size: usize) {
+        fn run_bulk_stream(&self, endpoint: u8, shared: &StreamShared, buffer_size: usize) -> Result<()> {
             // Walk the scripted sequence through the same SampleQueue
             // handoff the nusb reader uses: NON-BLOCKING acquire → drop
             // when the consumer is behind (never block, never stall). The
@@ -669,7 +714,7 @@ pub(crate) mod mock {
             if run.total > 0 {
                 log::info!("airspy: stream tolerated {} transient transfer errors", run.total);
             }
-            shared.finish_reading(|| {});
+            shared.finish_reading(|| Ok(()))
         }
 
         fn release_interface(&self, _iface: u8) -> Result<()> {
@@ -725,6 +770,110 @@ pub(crate) mod mock {
                 std::thread::sleep(EXHAUSTED_BULK_POLL);
                 true
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+
+    struct Queue<'a> {
+        clock: &'a Cell<Instant>,
+        pending: usize,
+        // Each step is (delay, completion status). None means no completion;
+        // all completed statuses must be reaped during cancellation.
+        steps: VecDeque<(Duration, Option<core::result::Result<(), TransferError>>)>,
+        cancelled: bool,
+        waits: Vec<Duration>,
+    }
+
+    impl CancellationQueue for Queue<'_> {
+        fn cancel_all(&mut self) {
+            assert!(!self.cancelled, "cancel once before draining");
+            self.cancelled = true;
+        }
+        fn pending(&self) -> usize { self.pending }
+        fn wait_for_completion(&mut self, timeout: Duration) {
+            assert!(self.cancelled);
+            self.waits.push(timeout);
+            let (delay, status) = self.steps.pop_front().unwrap_or((timeout, None));
+            assert!(delay <= timeout, "poll exceeded its budget");
+            self.clock.set(self.clock.get() + delay);
+            if status.is_some() { self.pending -= 1; }
+        }
+    }
+
+    fn queue(clock: &Cell<Instant>, pending: usize) -> Queue<'_> {
+        Queue { clock, pending, steps: VecDeque::new(), cancelled: false, waits: Vec::new() }
+    }
+
+    #[test]
+    fn delayed_cancellation_survives_an_empty_poll() {
+        let clock = Cell::new(Instant::now());
+        let mut q = queue(&clock, 2);
+        q.steps.extend([
+            (EVENT_TIMEOUT, None),
+            (Duration::from_millis(1), Some(Err(TransferError::Cancelled))),
+            (Duration::from_millis(1), Some(Err(TransferError::Cancelled))),
+        ]);
+        drain_cancelled(&mut q, CANCEL_TIMEOUT, || clock.get()).expect("complete cancellation");
+        assert_eq!(q.pending, 0, "stop must reap completions after a client timeout");
+        assert_eq!(q.waits.len(), 3);
+    }
+
+    #[test]
+    fn mixed_completion_statuses_are_all_reaped() {
+        let clock = Cell::new(Instant::now());
+        let mut q = queue(&clock, 4);
+        for status in [Ok(()), Err(TransferError::Cancelled), Err(TransferError::Disconnected), Err(TransferError::Fault)] {
+            q.steps.push_back((Duration::ZERO, Some(status)));
+        }
+        drain_cancelled(&mut q, CANCEL_TIMEOUT, || clock.get()).expect("all reaped");
+        assert_eq!(q.pending, 0);
+    }
+
+    #[test]
+    fn hung_cancellation_has_a_deadline_and_reports_remaining_count() {
+        let clock = Cell::new(Instant::now());
+        let start = clock.get();
+        let mut q = queue(&clock, 16);
+        q.steps.push_back((Duration::ZERO, Some(Err(TransferError::Cancelled))));
+        let result = drain_cancelled(&mut q, CANCEL_TIMEOUT, || clock.get());
+        assert!(matches!(result, Err(Error::ShutdownTimeout { pending: 15 })));
+        assert_eq!(clock.get() - start, CANCEL_TIMEOUT);
+    }
+
+    #[test]
+    fn final_poll_is_limited_to_remaining_budget() {
+        let clock = Cell::new(Instant::now());
+        let mut q = queue(&clock, 1);
+        let budget = Duration::from_millis(25);
+        assert!(matches!(drain_cancelled(&mut q, budget, || clock.get()), Err(Error::ShutdownTimeout { pending: 1 })));
+        assert_eq!(q.waits, [budget]);
+    }
+
+    #[test]
+    fn empty_pool_does_not_wait() {
+        let clock = Cell::new(Instant::now());
+        let mut q = queue(&clock, 0);
+        drain_cancelled(&mut q, CANCEL_TIMEOUT, || clock.get()).expect("empty");
+        assert!(q.cancelled && q.waits.is_empty());
+    }
+
+    #[test]
+    fn repeated_drains_leave_no_pending_transfers() {
+        let clock = Cell::new(Instant::now());
+        for _ in 0..100 {
+            let mut q = queue(&clock, TRANSFER_COUNT);
+            q.steps.push_back((EVENT_TIMEOUT, None));
+            for _ in 0..TRANSFER_COUNT {
+                q.steps.push_back((Duration::ZERO, Some(Err(TransferError::Cancelled))));
+            }
+            drain_cancelled(&mut q, CANCEL_TIMEOUT, || clock.get()).expect("drained before next pool");
+            assert_eq!(q.pending, 0);
         }
     }
 }
