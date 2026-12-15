@@ -114,7 +114,9 @@ pub async fn serve(ctx: Arc<Ctx>, listener: std::net::TcpListener) -> std::io::R
             _ = terminate() => log::info!("Caught an Exit Signal..."),
         }
         let ctx3 = ctx2.clone();
-        let _ = tokio::task::spawn_blocking(move || ctx3.quit()).await;
+        if let Err(e) = tokio::task::spawn_blocking(move || ctx3.quit()).await.unwrap_or_else(|_| Err("shutdown worker failed".into())) {
+            log::error!("Recording shutdown could not confirm completion: {e}");
+        }
         publish(&ctx2.hub, ToClient::Quit);
         // Let the sessions deliver it before the connections close.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -2025,8 +2027,7 @@ async fn command(ctx: &Arc<Ctx>, cmd: Command, listen: &mut Option<Listen>, subs
         }
         Command::Stop => {
             let ctx2 = ctx.clone();
-            let _ = tokio::task::spawn_blocking(move || ctx2.stop_recording()).await;
-            None
+            failed(tokio::task::spawn_blocking(move || ctx2.stop_recording()).await.unwrap_or_else(|_| Err("recording stop worker failed".into())))
         }
         Command::Devices => tokio::task::spawn_blocking(devices).await.ok(),
         Command::FindRadios => {

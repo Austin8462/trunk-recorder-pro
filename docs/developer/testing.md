@@ -209,3 +209,17 @@ are not a version upgrade. Run the locked release workspace suite normally.
 A real verified official-package upgrade plus failure/crash recovery is a separate
 explicit lab acceptance run; record the exact archive/ELF/source/config hashes,
 result and controller revision. Synthetic bytes never count as that acceptance.
+
+### Recording completion and persistence
+
+`runtime::completion_tests` drains queued generated FM IQ through the real DSP,
+Session finish, finish workers, call files and SQLite store (the generated steady
+tone is explicitly retained with the existing keepNoiseCalls fixture setting). It checks successful
+preservation plus failed learned-state writes and an unwritable recordings path.
+Worker-panic/missing-result tests require all remaining workers to be joined and
+a failed Stop to remain failed on a second call. A delayed error publication
+cannot interleave with a new lifecycle operation. `db::persistence_tests` covers
+queued writes, discarded savepoints followed by successful batches, disabled
+stores and a full writer queue. These run in the normal release workspace suite;
+no hardware, production data or network release is used. This is a recorder
+completion prerequisite, not managed-installation or dashboard apply acceptance.

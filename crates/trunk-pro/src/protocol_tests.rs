@@ -74,7 +74,7 @@ fn texts(out: &mut Vec<Output>, into: &mut Vec<Value>) {
 
 /// Noise, and an FM transmission (1 kHz tone, 151.4 Hz CTCSS) at +200 kHz
 /// from 0.5 to 2.5 s.
-fn air(fs: f64, secs: f64, mut each: impl FnMut(&[Complex32], f64)) {
+pub(crate) fn air(fs: f64, secs: f64, mut each: impl FnMut(&[Complex32], f64)) {
     let mut rng = 0x2545_f491_4f6c_dd1du64;
     let mut u = move || {
         rng ^= rng << 13;

@@ -359,9 +359,7 @@ impl Ctx {
         if l.quitting {
             return Ok(());
         }
-        if let Some(r) = l.recording.take() {
-            r.stop();
-        }
+        l.stop_recording()?;
         // (Taken once the run before has stopped: an edit made meanwhile is the one run.)
         let cfg = self.config.lock().unwrap().clone();
         if l.survey.as_ref().is_some_and(|s| s.uses_any(&cfg.sources)) {
@@ -425,9 +423,7 @@ impl Ctx {
         if l.recording.as_ref().is_some_and(|r| !r.finished()) {
             return Err(format!("Stop recording first — {what} needs the radio to itself (or scan with a spare radio)."));
         }
-        if let Some(r) = l.recording.take() {
-            r.stop();
-        }
+        l.stop_recording()?;
         if l.survey.as_ref().is_some_and(|s| !s.spare()) {
             self.end_survey(l);
         }
@@ -435,10 +431,14 @@ impl Ctx {
     }
 
     /// Stop recording, if it is (a survey on a spare radio goes on).
-    pub fn stop_recording(&self) {
-        if let Some(r) = self.lifecycle.lock().unwrap().recording.take() {
-            r.stop();
+    pub fn stop_recording(&self) -> Result<(), String> {
+        let mut l = self.lifecycle.lock().map_err(|_| "lifecycle poisoned")?;
+        let result = l.stop_recording().and_then(|()| l.stop_error.clone().map_or(Ok(()), Err));
+        // Keep Stop's state publication serialized with a concurrent Start.
+        if let Err(e) = &result {
+            self.set_phase(Phase::Idle, Some(e.clone()), false);
         }
+        result
     }
 
     /// Stop (`on` false) or start again system `id` while recording goes on, the other systems
@@ -507,6 +507,7 @@ impl Ctx {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn update_pilot_ready(&self) -> Result<(), String> {
         let l = self.lifecycle.lock().map_err(|_| "lifecycle poisoned")?;
+        if let Some(e) = &l.stop_error { return Err(e.clone()); }
         if l.recording.is_some() || l.survey.is_some() { return Err("pilot requires an idle recorder".into()); }
         let c = self.config.lock().map_err(|_| "config poisoned")?;
         if !c.sources.is_empty() || !c.systems.is_empty() || !c.conventional.is_empty() || !c.plugins.is_empty() {
@@ -522,7 +523,7 @@ impl Ctx {
         if self.db.is_disabled() || self.db.failure().is_some() || f.writer_stopped || f.batch.is_some() || f.backup.is_some() || f.retention.is_some() {
             return Err("pilot store is disabled, stopped or has an unresolved persistence error".into());
         }
-        self.db.flush()
+        self.db.confirm_persistence()
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn drain_update_pilot(&self) -> Result<(), String> {
@@ -534,13 +535,13 @@ impl Ctx {
     }
 
     /// Stop everything, for good: nothing starts once quitting.
-    pub fn quit(&self) {
-        let mut l = self.lifecycle.lock().unwrap();
-        if let Some(r) = l.recording.take() {
-            r.stop();
-        }
-        self.end_survey(&mut l);
+    pub fn quit(&self) -> Result<(), String> {
+        let mut l = self.lifecycle.lock().map_err(|_| "lifecycle poisoned")?;
         l.quitting = true;
+        let result = l.stop_recording().and_then(|()| l.stop_error.clone().map_or(Ok(()), Err));
+        // A recording failure must not leave the survey running.
+        self.end_survey(&mut l);
+        result
     }
 
     /// The survey stops, if one is running (the lock held).
@@ -561,11 +562,28 @@ pub struct Lifecycle {
     pub survey: Option<crate::survey::SurveyRunner>,
     /// The recorder is exiting: nothing starts any more.
     quitting: bool,
+    /// Consuming a failed Runner does not turn a second Stop into success.
+    /// Retained until process restart, including after files end themselves.
+    stop_error: Option<String>,
+}
+
+impl Lifecycle {
+    fn stop_recording(&mut self) -> Result<(), String> {
+        let result = self.recording.take().map_or(Ok(()), Runner::stop);
+        if let Err(e) = &result {
+            log::error!("Recording stopped with incomplete work: {e}");
+            self.stop_error.get_or_insert_with(|| e.clone());
+        }
+        // Ordinary recording may start again once stopped. Updater/readiness
+        // callers must still consider the retained stop_error.
+        result
+    }
 }
 
 pub struct Runner {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    complete: mpsc::Receiver<Result<(), String>>,
     /// Each source's live controls (a gain changed in Setup goes through them).
     controls: Vec<Arc<Control>>,
 }
@@ -691,12 +709,27 @@ impl Runner {
         self.threads.last().is_some_and(|t| t.is_finished())
     }
 
-    pub fn stop(self) {
+    pub fn stop(self) -> Result<(), String> {
         self.stop.store(true, Ordering::Relaxed);
-        for t in self.threads {
-            let _ = t.join();
+        let joined = join_workers(self.threads);
+        // The engine's sender is gone after its thread is joined. Missing
+        // completion, including panic, must never stand in for saved work.
+        let completed = self.complete.try_recv().map_err(|_| "the engine did not confirm recording completion".to_string()).and_then(|r| r);
+        joined.and(completed)
+    }
+}
+
+/// Join every worker even if an earlier one panicked. Never include panic
+/// payloads in the interface: they may contain private recorder data.
+fn join_workers(threads: Vec<JoinHandle<()>>) -> Result<(), String> {
+    let mut failed = None;
+    for t in threads {
+        let name = t.thread().name().unwrap_or("recording").to_string();
+        if t.join().is_err() {
+            failed.get_or_insert_with(|| format!("{name} worker failed before confirming completion"));
         }
     }
+    failed.map_or(Ok(()), Err)
 }
 
 /// Start recording with `cfg`. The engine thread reports the phase.
@@ -801,7 +834,11 @@ pub fn start(ctx: Arc<Ctx>, mut cfg: Config) -> Result<Runner, String> {
     // The engine's commands: open before its thread is, so none sent meanwhile is lost.
     let ctl = mpsc::channel::<EngineCmd>();
     *ctx.engine.lock().unwrap() = Some(ctl.0.clone());
-    let spawned = std::thread::Builder::new().name("engine".into()).spawn(move || engine_thread(ctx2, cfg, session, queues, stop2, (epoch_ms, epoch_at), ctl));
+    let (completed, complete) = mpsc::channel();
+    let spawned = std::thread::Builder::new().name("engine".into()).spawn(move || {
+        let result = engine_thread(ctx2, cfg, session, queues, stop2, (epoch_ms, epoch_at), ctl);
+        let _ = completed.send(result);
+    });
     match spawned {
         Ok(t) => threads.push(t),
         Err(e) => {
@@ -809,7 +846,7 @@ pub fn start(ctx: Arc<Ctx>, mut cfg: Config) -> Result<Runner, String> {
             return Err(undo(threads, e));
         }
     }
-    Ok(Runner { stop, threads, controls })
+    Ok(Runner { stop, threads, complete, controls })
 }
 
 /// Where a system's band plan is kept between runs.
@@ -1246,7 +1283,7 @@ fn wall_less(recording_ms: f64) -> f64 {
 /// instant, for the session's clock. `ctl`: everything for this thread — the
 /// sources' errors and ends (by way of their decoding threads), and the
 /// browsers' and the server's changes ([`Ctx::engine`] holds its sender).
-fn engine_thread(ctx: Arc<Ctx>, cfg: Config, mut session: Session, queues: Vec<mpsc::Receiver<SourceMsg>>, stop: Arc<AtomicBool>, epoch: (f64, Instant), ctl: (mpsc::Sender<EngineCmd>, mpsc::Receiver<EngineCmd>)) {
+fn engine_thread(ctx: Arc<Ctx>, cfg: Config, mut session: Session, queues: Vec<mpsc::Receiver<SourceMsg>>, stop: Arc<AtomicBool>, epoch: (f64, Instant), ctl: (mpsc::Sender<EngineCmd>, mpsc::Receiver<EngineCmd>)) -> Result<(), String> {
     // (Running, with what the config left out said: set to receive on a source that isn't one.)
     ctx.set_phase(Phase::Running, session.left_out(), false);
     // Calls are stamped by this clock: the clock's health watches it against the wall clock.
@@ -1326,6 +1363,7 @@ fn engine_thread(ctx: Arc<Ctx>, cfg: Config, mut session: Session, queues: Vec<m
     let now_ms = || epoch.0 + epoch.1.elapsed().as_secs_f64() * 1000.0;
     let mut out = Vec::new();
     let mut ended_all = false;
+    let mut writes_failed = false;
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -1334,6 +1372,7 @@ fn engine_thread(ctx: Arc<Ctx>, cfg: Config, mut session: Session, queues: Vec<m
         // (What the sources decoded meanwhile is collected below, every 20 ms at most.)
         let mut next = rx.recv_timeout(Duration::from_millis(20)).ok();
         while let Some(c) = next {
+            writes_failed |= matches!(&c, EngineCmd::Lost(l) if l.why == NotSaved::WriteFailed);
             // (Not "ended" when the user stopped it: the file thread ends on stop too.)
             ended_all |= command(&ctx, &mut session, c, now_ms(), &mut out) && !stop.load(Ordering::Relaxed);
             next = rx.try_recv().ok();
@@ -1361,21 +1400,22 @@ fn engine_thread(ctx: Arc<Ctx>, cfg: Config, mut session: Session, queues: Vec<m
     ctx.set_phase(Phase::Stopping, None, false);
     // The decoding threads finish what their sources had already sent
     // ([`feed_source`]); once the sources are gone (stopped, or files at their end).
-    for f in feeders {
-        let _ = f.join();
-    }
+    let mut result = join_workers(feeders);
     ctx.iq.session_ended();
     session.correct_wall_clock(wall_less(now_ms()));
     session.poll(now_ms(), &mut out);
     session.finish(&mut out);
     deliver(&ctx, &mut out, ctx.plugins.host().as_deref(), &rules, &fin);
     drop(fin_tx);
-    for f in finishers {
-        let _ = f.join();
-    }
+    let finished = join_workers(finishers);
+    if result.is_ok() { result = finished; }
     // (What the finishers said of their calls meanwhile: a call lost as it stopped is still lost.)
     while let Ok(c) = rx.try_recv() {
+        writes_failed |= matches!(&c, EngineCmd::Lost(l) if l.why == NotSaved::WriteFailed);
         command(&ctx, &mut session, c, now_ms(), &mut out);
+    }
+    if result.is_ok() && writes_failed {
+        result = Err("one or more calls could not be written during recording".into());
     }
     session.flush(&mut out);
     deliver(&ctx, &mut out, None, &rules, &|_| {});
@@ -1383,12 +1423,15 @@ fn engine_thread(ctx: Arc<Ctx>, cfg: Config, mut session: Session, queues: Vec<m
     ctx.plugins.stop(Duration::from_secs(10));
     save_due(&ctx, &mut session, now_ms(), true);
     // (All of it in the store before recording is said to have stopped.)
-    if let Err(e) = ctx.db.flush() {
-        log::warn!("Call store: {e}");
-    }
+    // A deliberately disabled store remains supported for ordinary recording.
+    // An opened/failed store cannot silently lose writes and still confirm Stop.
+    let saved = if ctx.db.is_disabled() && ctx.db.failure().is_none() { Ok(()) } else { ctx.db.confirm_persistence() };
+    if let Err(e) = &saved { log::warn!("Call store: {e}"); }
+    if result.is_ok() { result = saved; }
     ctx.clock.recording(None);
     stop.store(true, Ordering::Relaxed);
-    ctx.set_phase(Phase::Idle, None, ended_all);
+    ctx.set_phase(Phase::Idle, result.as_ref().err().cloned(), ended_all);
+    result
 }
 
 /// One command for the running session. True when it was its last source's end.
@@ -2005,7 +2048,9 @@ mod live_tests {
         *ctx.run.lock().unwrap() = Some(run.clone());
         ctx.phase.lock().unwrap().phase = Phase::Running;
         let controls: Vec<Arc<Control>> = run.sources.iter().map(|_| Arc::default()).collect();
-        ctx.lifecycle.lock().unwrap().recording = Some(Runner { stop: Arc::default(), threads: Vec::new(), controls: controls.clone() });
+        let (done, complete) = mpsc::channel();
+        done.send(Ok(())).unwrap();
+        ctx.lifecycle.lock().unwrap().recording = Some(Runner { stop: Arc::default(), threads: Vec::new(), complete, controls: controls.clone() });
         (ctx, controls, dir)
     }
 
@@ -2710,5 +2755,123 @@ mod product_tests {
         assert_eq!(stored(&ctx, &rel), [was("page", "pager", "MEDIC 9")]);
         let listed = ctx.recent.lock().unwrap()[0].clone();
         assert_eq!((listed.audio, listed.products.len()), (false, 1));
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+
+    #[test]
+    fn stopping_joins_remaining_workers_after_a_panic_and_keeps_failure() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let (s, f) = (stop.clone(), finished.clone());
+        let panic = std::thread::Builder::new().name("source-fixture".into()).spawn(|| panic!("private panic payload")).unwrap();
+        let later = std::thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(1)); }
+            f.store(true, Ordering::Release);
+        });
+        let (done, complete) = mpsc::channel(); done.send(Ok(())).unwrap();
+        let mut l = Lifecycle { recording: Some(Runner { stop, threads: vec![panic, later], complete, controls: vec![] }), ..Default::default() };
+        let e = l.stop_recording().unwrap_err();
+        assert!(e.contains("source-fixture") && !e.contains("private panic payload"));
+        assert!(finished.load(Ordering::Acquire), "remaining workers were joined");
+        assert!(l.recording.is_none());
+        l.stop_recording().unwrap();
+        assert_eq!(l.stop_error.as_deref(), Some(e.as_str()), "ordinary Stop must not erase failed completion");
+    }
+
+    #[test]
+    fn a_missing_engine_completion_is_never_an_acknowledgement() {
+        let (done, complete) = mpsc::channel(); drop(done);
+        let r = Runner { stop: Arc::default(), threads: vec![std::thread::spawn(|| {})], complete, controls: vec![] };
+        assert!(r.stop().unwrap_err().contains("did not confirm"));
+    }
+
+    /// A phase reader can delay Stop's error publication. A new Start must
+    /// not acquire the lifecycle while the old Stop still has state to report.
+    #[test]
+    fn stop_error_publication_stays_serialized_with_a_new_start() {
+        let dir = crate::db::TestDir::new("completion-serialized");
+        let ctx = crate::protocol_tests::ctx(Config::default(), &dir);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (done, complete) = mpsc::channel(); done.send(Err("fixture completion failed".into())).unwrap();
+        ctx.lifecycle.lock().unwrap().recording = Some(Runner { stop: stop.clone(), threads: vec![], complete, controls: vec![] });
+        let phase = ctx.phase.lock().unwrap();
+        let c = ctx.clone(); let worker = std::thread::spawn(move || c.stop_recording());
+        let until = Instant::now() + Duration::from_secs(2);
+        while !stop.load(Ordering::Relaxed) && Instant::now() < until { std::thread::sleep(Duration::from_millis(1)); }
+        let began = stop.load(Ordering::Relaxed);
+        let until = Instant::now() + Duration::from_millis(200);
+        let mut interleaved = false;
+        while Instant::now() < until {
+            if let Ok(l) = ctx.lifecycle.try_lock() {
+                interleaved |= l.recording.is_none() && l.stop_error.is_some();
+            }
+            if interleaved { break; }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(phase);
+        let result = worker.join().unwrap();
+        assert!(began && result.is_err());
+        assert!(!interleaved, "a new lifecycle operation could race the old error publication");
+    }
+
+    /// Real queued IQ -> DSP -> Session::finish -> finish workers -> WAV,
+    /// JSON and SQLite. No radio, plugin, release download or fake version.
+    #[test]
+    fn queued_recording_completes_files_and_state_and_refuses_write_loss() {
+        for failure in ["none", "store", "files"] {
+            let dir = crate::db::TestDir::new(&format!("completion-{failure}"));
+            let calls = dir.join("calls");
+            if failure == "files" { fs::write(&calls, b"not a directory").unwrap(); }
+            else { fs::create_dir(&calls).unwrap(); }
+            let mut cfg = crate::protocol_tests::conventional_config();
+            cfg.recording.capture_dir = calls.to_string_lossy().into_owned();
+            cfg.recording.archive_wav = true; cfg.recording.archive_m4a = false; cfg.recording.call_log = true;
+            // This is a steady synthetic tone, not speech. Retain it using
+            // the existing fixture setting; product defaults stay unchanged.
+            cfg.recording.keep_noise_calls = true;
+            let ctx = crate::protocol_tests::ctx(cfg, &dir);
+            ctx.folders.recordings.set_path(&calls);
+            if failure == "store" { ctx.db.refuse_for_test("kept", "key", "'learned'"); }
+            ctx.db.send(Change::Kept { kind: "test".into(), key: "learned".into(), value: Some("preserved".into()) });
+            ctx.db.flush().unwrap();
+            let cfg = ctx.config.lock().unwrap().clone();
+            let epoch = (crate::clock::unix_ms() as f64, Instant::now());
+            let mut session = Session::new(cfg.clone(), &Default::default(), epoch.0, &|_| None, local_offset).unwrap();
+            session.attach(ctx.shared.clone());
+            let (tx, queue) = mpsc::sync_channel(QUEUE_BLOCKS);
+            let mut sink = crate::sdr::Sink::new(0, tx, 2_400_000.0, false);
+            crate::protocol_tests::air(2_400_000.0, 1.5, |iq, t| {
+                assert!(sink.iq(iq, 0, epoch.1 + Duration::from_secs_f64(t)));
+            });
+            drop(sink);
+            let stop = Arc::new(AtomicBool::new(true));
+            let (c, s) = (ctx.clone(), stop.clone());
+            let (done, complete) = mpsc::channel();
+            let engine = std::thread::spawn(move || {
+                let result = engine_thread(c, cfg, session, vec![queue], s, epoch, mpsc::channel());
+                let _ = done.send(result);
+            });
+            ctx.lifecycle.lock().unwrap().recording = Some(Runner { stop, threads: vec![engine], complete, controls: vec![] });
+            let result = ctx.stop_recording();
+            if failure == "none" {
+                result.unwrap();
+                assert_eq!(ctx.db.kept("test", "learned").unwrap().as_deref(), Some("preserved"));
+                let recent = ctx.recent.lock().unwrap();
+                assert_eq!(recent.len(), 1, "the unfinished transmission was saved at Stop");
+                let call = &recent[0];
+                assert!(ctx.db.one(&call.path).unwrap().is_some());
+                assert!(calls.join(format!("{}.wav", call.path)).metadata().unwrap().len() > 44);
+                assert!(calls.join(format!("{}.json", call.path)).is_file());
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.contains(if failure == "store" { "discarded writes" } else { "calls could not be written" }), "{error}");
+                assert_eq!(ctx.stop_recording(), Err(error));
+                assert!(ctx.phase.lock().unwrap().error.is_some());
+            }
+        }
     }
 }

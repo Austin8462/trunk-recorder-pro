@@ -35,6 +35,9 @@ pub struct Faults {
     pub batch: Option<String>,
     pub backup: Option<String>,
     pub retention: Option<String>,
+    /// A write was discarded since this store opened. A later successful
+    /// commit cannot reconstruct it or establish an updater's safe drain.
+    pub lost_writes: bool,
 }
 
 /// Start the `db-writer` thread over `store`; it runs until every sender of
@@ -142,15 +145,18 @@ impl Writer {
         } else {
             let applied = self.store.apply(changes);
             match &applied {
-                Ok(failed) => {
+                Ok(applied) => {
                     self.commits.fetch_add(1, Ordering::Relaxed);
                     if let Some(tell) = self.report.lock().unwrap().as_ref() {
-                        failed.iter().for_each(|f| tell(f.clone()));
+                        applied.failed.iter().for_each(|f| tell(f.clone()));
                     }
                 }
                 Err(e) => log::warn!("Store: {e}"),
             }
-            self.faults.lock().unwrap().batch = applied.as_ref().err().cloned();
+            let mut faults = self.faults.lock().unwrap();
+            faults.batch = applied.as_ref().err().cloned();
+            faults.lost_writes |= applied.as_ref().map_or(true, |a| a.lost);
+            drop(faults);
             applied.map(drop)
         };
         if let Some(b) = retire.filter(|_| outcome.is_ok()) {

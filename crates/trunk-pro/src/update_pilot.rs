@@ -257,7 +257,7 @@ impl RecorderChannel {
         // Save failures in the normal UI can be nonfatal. A pilot drain cannot
         // acknowledge them as durable: save and read back the exact config.
         ctx.config.lock().map_err(err)?.save(&ctx.config_path).map_err(err)?;
-        ctx.db.flush()?;
+        ctx.db.confirm_persistence()?;
         send(&mut self.stream, json!({"nonce":self.nonce,"drained":true}))
     }
 }

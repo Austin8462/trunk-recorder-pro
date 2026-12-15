@@ -115,7 +115,18 @@ its source had already queued; the engine then joins them, polls, runs `session.
 delivers the last calls, joins the finish threads, gives each plugin 10 s from when it has read
 `shutdown` (after up to 30 s to work through its queue), and saves band plans, aliases, AutoTune
 scores and the radio registry. Ctrl-C, SIGTERM and the interface's **Quit** all go through this
-path.
+path. The native Runner also requires an explicit engine completion result:
+source, DSP and finish-worker panics, failed call writes and discarded store
+writes make Stop fail. Every owned recording worker is still joined after an
+error in each explicit join loop; panic payloads are not included in the returned
+error. Missing engine completion remains a failure and does not certify the
+quiescence of detached work. A failed completion
+is retained by the lifecycle until process restart, so repeating Stop or starting
+again cannot hide it from updater readiness. Ordinary recording can start again
+once stopped; that does not erase earlier incomplete work. The store's bounded persistence acknowledgement refuses an
+off/busy/unresponsive writer and remembers failed savepoints even after a later
+successful batch. It confirms submitted writes, not quiescence of other
+background producers, plugin recovery or a complete updater-safe shutdown.
 
 **Survey** (`trunk-pro/src/survey.rs`, `trunk-core/src/survey.rs`) has the same shape: one source
 thread (`runtime::spawn_source`) retuned on request, and one survey thread stepping through the

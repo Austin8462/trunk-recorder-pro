@@ -5,6 +5,12 @@ under `## [<version>]` when the tag `v<version>` is pushed).
 
 ## [Unreleased]
 
+- Recording Stop reports worker and persistence failures instead of silently
+  confirming completion. Discarded store writes remain known after later
+  successful commits. Failed completion remains visible for updater readiness
+  until process restart, while ordinary recording can be started again. The updater pilot uses the same bounded
+  persistence acknowledgement. This does not enable real-installation updates.
+
 - Experimental Linux x86_64 CLI installation pilot for new private idle fixtures:
   verified package replacement, config/SQLite drain acknowledgement, complete
   restore points and data-before-binary recovery. Existing installations,

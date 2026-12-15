@@ -548,6 +548,32 @@ impl Db {
         wait.recv().map_err(|_| "the writer has stopped".to_string())?
     }
 
+    /// Bounded acknowledgement for work submitted before this call. Unlike
+    /// a routine flush, an off store or any discarded write since open is
+    /// refused, including a failed savepoint in an otherwise committed batch.
+    /// This is a barrier, not a lease: callers must also stop other producers
+    /// and wait for recorder exit before snapshotting or replacing any data.
+    pub(crate) fn confirm_persistence(&self) -> Result<(), String> {
+        let i = self.0.as_deref().ok_or("the call store is off; persistence cannot be confirmed")?;
+        let tx = i.tx.as_ref().ok_or("the writer has stopped")?;
+        let (done, wait) = std::sync::mpsc::channel();
+        tx.try_send(Msg::Flush(done)).map_err(|e| match e {
+            std::sync::mpsc::TrySendError::Full(_) => "the writer queue is busy; persistence was not confirmed",
+            std::sync::mpsc::TrySendError::Disconnected(_) => "the writer has stopped",
+        })?;
+        let committed = wait.recv_timeout(Duration::from_secs(30)).map_err(|e| match e {
+            std::sync::mpsc::RecvTimeoutError::Timeout => "the writer did not confirm persistence within 30 seconds",
+            std::sync::mpsc::RecvTimeoutError::Disconnected => "the writer has stopped",
+        })?;
+        // SQL/connection diagnostics can contain private state. The writer
+        // logs them; a shared state/error reply only needs the safe outcome.
+        committed.map_err(|_| "the writer could not commit pending state")?;
+        if i.faults.lock().map_err(|_| "store faults poisoned")?.lost_writes {
+            return Err("the store discarded writes since it opened; persistence cannot be confirmed".into());
+        }
+        Ok(())
+    }
+
     /// Transactions the writer has committed since open.
     #[cfg(test)]
     pub fn commits(&self) -> u64 {
@@ -1371,10 +1397,73 @@ pub(crate) fn pilot_fixture(path: &Path, id: &str) -> Result<(), String> {
     let mut row = row::call_row("pilot/fixture", &record, false, true, None, now*1000); row.system_id=1;
     let failed = store.apply(vec![Change::Systems(vec![(1,"pilot".into(),"p25".into())]),
         Change::Kept{kind:"pilot".into(),key:"target".into(),value:Some(id.into())}, Change::Call{row,live:true}])?;
-    if !failed.is_empty() || !store.known("pilot/fixture")? { return Err("could not persist generated pilot record".into()); }
+    if failed.lost || !store.known("pilot/fixture")? { return Err("could not persist generated pilot record".into()); }
     use std::os::unix::fs::DirBuilderExt;
     let calls=path.parent().ok_or("no data parent")?.join("calls/pilot");
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&calls).map_err(|e|e.to_string())?;
     trunk_app::files::write_atomic(&calls.join("fixture.json"),serde_json::to_vec(&record).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    /// An ordinary flush can succeed after a lost savepoint. The update
+    /// barrier must retain that evidence even after later writes succeed.
+    #[test]
+    fn persistence_remembers_discarded_writes_after_successful_batches() {
+        let (db, _) = Db::for_test("persistence-loss");
+        db.refuse_for_test("kept", "key", "'lost'");
+        db.send(Change::Kept { kind: "test".into(), key: "lost".into(), value: Some("not saved".into()) });
+        db.flush().unwrap();
+        assert!(db.kept("test", "lost").unwrap().is_none());
+        db.send(Change::Kept { kind: "test".into(), key: "saved".into(), value: Some("kept".into()) });
+        db.flush().unwrap();
+        assert_eq!(db.kept("test", "saved").unwrap().as_deref(), Some("kept"));
+        assert!(db.facts().batch.is_none(), "current batch succeeded");
+        assert!(db.confirm_persistence().unwrap_err().contains("discarded writes"));
+        assert!(db.confirm_persistence().is_err(), "a second barrier cannot erase lost work");
+    }
+
+    #[test]
+    fn persistence_barrier_commits_queued_state_and_refuses_an_off_store() {
+        let (db, _) = Db::for_test("persistence-queued");
+        db.send(Change::Kept { kind: "test".into(), key: "queued".into(), value: Some("retained".into()) });
+        db.confirm_persistence().unwrap();
+        assert_eq!(db.kept("test", "queued").unwrap().as_deref(), Some("retained"));
+        assert!(Db::disabled().confirm_persistence().is_err());
+        assert!(Db::failed("fixture failure").confirm_persistence().is_err());
+    }
+
+    #[test]
+    fn persistence_reply_does_not_expose_private_commit_diagnostics() {
+        let (mut db, _) = Db::for_test("persistence-private-error");
+        let (tx, rx) = sync_channel(1);
+        db.0.as_mut().and_then(Arc::get_mut).unwrap().tx = Some(tx);
+        let worker = std::thread::spawn(move || {
+            let Msg::Flush(done) = rx.recv().unwrap() else { panic!("expected persistence barrier") };
+            done.send(Err("private fixture SQL connection detail".into())).unwrap();
+        });
+        let result = db.confirm_persistence();
+        worker.join().unwrap();
+        assert_eq!(result, Err("the writer could not commit pending state".into()));
+    }
+
+    /// Refuse a full command queue instead of blocking before the reply's
+    /// deadline can even begin. Release the fake reader before joining on
+    /// failure, so a broken implementation does not strand this test.
+    #[test]
+    fn persistence_barrier_refuses_a_full_writer_queue_without_waiting() {
+        let (mut db, _) = Db::for_test("persistence-full");
+        let (tx, rx) = sync_channel(1);
+        tx.try_send(Msg::Checkpoint).unwrap();
+        db.0.as_mut().and_then(Arc::get_mut).unwrap().tx = Some(tx);
+        let (told, done) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || { let _ = told.send(db.confirm_persistence()); });
+        let result = done.recv_timeout(Duration::from_secs(2));
+        drop(rx);
+        worker.join().unwrap();
+        assert!(result.unwrap().unwrap_err().contains("queue is busy"));
+    }
 }

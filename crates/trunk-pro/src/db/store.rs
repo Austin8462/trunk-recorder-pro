@@ -19,6 +19,14 @@ use super::schema::SCHEMA_VERSION;
 use super::sql::{savepoint, Dialect, Exec, Params, V};
 use crate::vals;
 
+/// Outcome of a committed batch. A savepoint can discard a change even
+/// though the surrounding transaction commits. Keep that distinct from the
+/// user edits whose failure is also reported to the interface.
+pub struct Applied {
+    pub failed: Vec<String>,
+    pub lost: bool,
+}
+
 /// A change for the store, as the writer hands it over in a batch: each is
 /// whole or not at all, and one that fails is logged and the rest go on.
 #[allow(clippy::large_enum_variant)] // one row per call; boxing it would only add a hop
@@ -161,18 +169,20 @@ impl Store {
     /// One batch in one transaction; each change in a savepoint, whole or
     /// not at all, and one that fails is logged and the rest go on. What
     /// people made that failed (a talkgroup edit), said for them.
-    pub fn apply(&self, batch: Vec<Change>) -> Result<Vec<String>, String> {
+    pub fn apply(&self, batch: Vec<Change>) -> Result<Applied, String> {
         self.write(|x| {
             let mut failed = Vec::new();
+            let mut lost = false;
             for change in &batch {
                 if let Err(e) = savepoint(x, |x| apply_one(x, change)) {
+                    lost = true;
                     log::warn!("Store: {} failed: {e}", change.what());
                     if change.urgent() {
                         failed.push(format!("Couldn't save the {}: {e}", change.what()));
                     }
                 }
             }
-            Ok(failed)
+            Ok(Applied { failed, lost })
         })
     }
 
